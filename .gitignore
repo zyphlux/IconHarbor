@@ -1,0 +1,12 @@
+*.json
+*.bin
+*.bak
+*.tmp
+*.log*
+*.exe
+*.zip
+*.lnk
+*.pdb
+.vs/
+obj/
+bin/
