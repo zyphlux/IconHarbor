@@ -1,28 +1,35 @@
+<img src="assets/IconHarbor.png" width="96" alt="IconHarbor lighthouse">
+
 # IconHarbor
 
-IconHarbor is a Windows tray utility for a specific three-layout workstation. It uses the Explorer folder view to save and restore desktop icon coordinates. The interface is in English.
+IconHarbor saves Windows desktop icon positions for each display setup. Give your desk, laptop, gaming monitor and Remote Desktop sessions their own layouts. Unregistered setups stay untouched, including temporary changes while a monitor wakes up.
 
-## Build and run
+## Getting started
 
-Run `.\build.ps1` in PowerShell on Windows 11 with the 64-bit .NET Framework compiler. It builds the tray executable and runs the routing, stability and batch-size tests. Copy IconHarbor.exe into a writable folder such as `%LOCALAPPDATA%\IconHarbor`. Run it there. For sign-in startup, put one shortcut to that executable in `shell:startup`. Exit any earlier version before replacing it.
+1. On Windows 11, run `.\build.ps1` in PowerShell. The build uses the 64-bit .NET Framework compiler and runs self-tests.
+2. Put `IconHarbor.exe` in a permanent folder and launch it. The executable includes the app and tray icons. Only one instance runs per session.
+3. Turn off **View → Auto arrange icons** in the desktop context menu. Arrange your icons, right-click the lighthouse in the system tray and choose **Save Layout Now**. Confirm the first registration.
+4. Repeat for each display setup you want to remember. Enable **Start at Sign-in** in the tray menu if desired.
 
-## Layouts
+## How it works
 
-- Dual displays use a 3840 x 2160 Samsung SAM77-series primary and a 1600 x 2560 RTK0000 portrait display on the left.
-- Remote Desktop uses a single Windows RDP display. Screen mirroring can still appear local.
-- Simulator uses a single local Odyssey G85SB (SAM72F2 or SAM7231).
-- Unrecognized configurations are ignored, including a temporary loss of the left display.
+Each registration matches the local or RDP session type, display count, monitor models, primary screen and working areas. This supports single and multiple displays. A changed resolution, taskbar position, screen order or scaling may require a new registration or manual save. Mirrored remote control software can appear as a local session.
 
-The hardware checks in Mode and Detect, the legacy grid conversion and the minimum of 40 identifiable items are installation-specific. Adapt these before using on other hardware. Turn off Explorer auto-arrange. Repeated names after stripping shortcut extensions are excluded.
+On returning to a registered setup, allow about 10 seconds for the displays to settle. IconHarbor then asks Explorer to move matching icons. **Restore Layout** reapplies the saved positions on demand. Files and shortcuts stay in their folders. Ambiguous duplicate names after removing shortcut extensions are skipped.
 
-## Saving changes
+After a successful restore, three identical samples six seconds apart save small changes in about 12–18 seconds. Choose **Save Layout Now** before switching immediately or after a major rearrangement. Automatic saves stop for overlapping positions, more than 12 moves, additions or removals in any category, or when more than half of a layout of at least three items moves or disappears. Small changes made by Windows can still be learned. **Pause / Resume** suspends both saving and restoration for the current run.
 
-With no private migration data, the first stable visit to each supported setup captures its current layout. Check the result before relying on it. On subsequent visits, allow about 10 seconds for restoration or 20 seconds for the simulator before rearranging icons.
+## Local profiles
 
-During normal operation, three identical samples six seconds apart save changes after about 12 to 18 seconds. Moving, adding or removing more than 12 items in any one category, or overlapping icons, blocks automatic saving. Right-click the tray icon and select **Save Layout Now** for an intentional large rearrangement or before switching displays immediately. A small Windows rearrangement can still be learned. **Restore Layout** reverts unsaved changes. Pause suspends both saving and restoration until resumed or restarted.
+Use **Open Profiles Folder** to find `%LOCALAPPDATA%\IconHarbor`. All installs under the same Windows account use this directory. No personal layouts are bundled with the program.
 
-## Local data and recovery
+- `profiles.json` lists the registered setups. Each record has a unique positive Id and a File stem. Keep both stable when editing a display Name. Protocol 0 is local and 2 is RDP. Count is the display count. The first matching rule wins.
+- The matching JSON snapshot contains private icon names and coordinates. One previous version is kept as a .bak file after replacement. Exit IconHarbor before restoring a backup or editing settings.
+- Advanced rules may use Models to match primary monitor identifiers, FirstCapture to record an initial layout and SettleSeconds to set a delay. Omitting Topology broadens a rule to any matching session, count and optional model. Keep exact matches unless you need that behavior.
+- Optional private migration files support a pre-install backup and a single-screen grid fallback. Logs and backups remain on the PC.
 
-Dual.json, Remote.json and Simulator.json live beside the executable. They contain private item names and coordinates. Each file has one previous .bak after an update. Exit the app before copying a backup over the corresponding JSON. Changed work areas or grid sizes may require a manual save. A legacy positions.json can seed a missing layout and provide a fallback for resized RDP sessions. Optional Before.json enables restoring the original dual-screen installation snapshot. Neither file is required for a fresh installation. Do not publish these files or logs.
+To remove IconHarbor, uncheck **Start at Sign-in**, choose **Exit** and remove the executable. Keep the profiles directory for a future installation.
 
-To stop automatic startup, remove the IconHarbor shortcut from the Startup folder and choose **Exit**. Keep the profile files if you want to reinstall.
+## Artwork
+
+The lighthouse has 11 icon sizes from 16 to 256 pixels. The smallest sizes use a simplified tower and a wider lantern. To regenerate the artwork, compile `assets/DrawIcon.cs` with the .NET Framework C# compiler and run the resulting program from the assets directory. Run the build script again to embed the updated icons.

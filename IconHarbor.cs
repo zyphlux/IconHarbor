@@ -57,14 +57,8 @@ interface View
 
 class Row
 {
-    public string name, screen;
-    public int x, y, id;
-}
-
-class Profile
-{
-    public string layout;
-    public Row[] items;
+    public string name;
+    public int x, y;
 }
 
 class IconHarbor
@@ -83,15 +77,24 @@ class IconHarbor
         void GetWindow(out P w);
     }
 
-    static string root = AppDomain.CurrentDomain.BaseDirectory;
+    static string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IconHarbor") + Path.DirectorySeparatorChar;
     static JavaScriptSerializer js = new JavaScriptSerializer();
-    static Profile[] profiles = File.Exists(root + "positions.json") ? js.Deserialize<Profile[]>(File.ReadAllText(root + "positions.json")) : null;
     static View v;
     static Point step, origin;
     static Dictionary<string, P> ids = new Dictionary<string, P>(StringComparer.OrdinalIgnoreCase);
     static Dictionary<string, Point> live = new Dictionary<string, Point>(StringComparer.OrdinalIgnoreCase);
+    static void ClearItems()
+    {
+        foreach (P ptr in ids.Values)
+            Marshal.FreeCoTaskMem(ptr);
+        ids.Clear();
+        live.Clear();
+        v = null;
+    }
+
     static void Read()
     {
+        ClearItems();
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
         object loc = 0, empty = null;
         int hwnd;
@@ -108,7 +111,7 @@ class IconHarbor
         v.Count(2, out count);
         v.Spacing(out step);
         if (tray == null)
-            Console.WriteLine("origin " + origin + " spacing " + step + " count " + count + " auto " + v.Auto());
+            Console.WriteLine("Desktop items: " + count);
         for (int i = 0; i < count; i++)
         {
             P id;
@@ -116,10 +119,6 @@ class IconHarbor
             string path;
             Marshal.ThrowExceptionForHR(SHGetNameFromIDList(id, 0x80028000, out path));
             string name = path.StartsWith("::") ? path : Path.GetFileName(path);
-            if (name.StartsWith("::{20D04", StringComparison.OrdinalIgnoreCase))
-                name = "此电脑";
-            if (name.StartsWith("::{645FF", StringComparison.OrdinalIgnoreCase))
-                name = "回收站";
             if (name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".url", StringComparison.OrdinalIgnoreCase))
                 name = Path.GetFileNameWithoutExtension(name);
             Point pt;
@@ -184,37 +183,94 @@ class IconHarbor
         return "?";
     }
 
-    static int Detect(int proto, int count, string model, bool dual)
+    // Profiles live in the user's data directory. A missing match is always inert.
+    class Rule
     {
-        if (proto == 2 && count == 1)
-            return 3;
-        if (proto == 0 && count == 1 && (model == "SAM72F2" || model == "SAM7231"))
-            return 4;
-        if (proto == 0 && count == 2 && dual)
-            return 2;
-        return -1;
+        public int Id, Protocol, Count;
+        public string Name, Topology, File;
+        public string[] Models;
+        public bool FirstCapture, GridFallback, AllowUndo;
+        public int SettleSeconds = 10;
+        public bool Matches(int protocol, int count, string topology, string primary)
+        {
+            return Protocol == protocol && Count == count && (String.IsNullOrEmpty(Topology) || Topology == topology) && (Models == null || Models.Contains(primary, StringComparer.OrdinalIgnoreCase));
+        }
+    }
+
+    static List<Rule> rules = new List<Rule>();
+    static string settings = root + "profiles.json";
+    static void LoadRules()
+    {
+        if (!File.Exists(settings))
+            return;
+        var next = js.Deserialize<List<Rule>>(File.ReadAllText(settings));
+        if (next == null || next.Any(r => r.Id < 1 || r.Count < 1 || String.IsNullOrWhiteSpace(r.Name) || !System.Text.RegularExpressions.Regex.IsMatch(r.File ?? "", @"^[A-Za-z0-9_-]+$") || new[] { "profiles", "Before", "positions" }.Contains(r.File, StringComparer.OrdinalIgnoreCase)) || next.Select(r => r.Id).Distinct().Count() != next.Count || next.Select(r => r.File).Distinct(StringComparer.OrdinalIgnoreCase).Count() != next.Count)
+            throw new Exception("Invalid profile definitions");
+        rules = next;
+    }
+
+    static Rule Find(int m)
+    {
+        return rules.Single(r => r.Id == m);
+    }
+
+    static string Topology()
+    {
+        return String.Join(";", Screen.AllScreens.OrderBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y).Select(s => s.WorkingArea.ToString() + s.Primary + Model(s)));
     }
 
     static int Mode()
     {
-        if (Query(8) != 0)
+        if (Query(8) != 0 || Screen.PrimaryScreen == null)
             return -1;
-        var screens = Screen.AllScreens;
-        var p = Screen.PrimaryScreen;
-        if (p == null)
+        int proto = Query(16);
+        if (proto != 0 && proto != 2)
             return -1;
-        string model = Model(p);
-        return Detect(Query(16), screens.Length, model, model.StartsWith("SAM77") && p.Bounds.Size == new Size(3840, 2160) && screens.Any(s => !s.Primary && s.Bounds.Right <= 0 && s.Bounds.Width == 1600 && s.Bounds.Height == 2560 && Model(s) == "RTK0000"));
+        string geometry = Topology(), primary = Model(Screen.PrimaryScreen);
+        var rule = rules.FirstOrDefault(r => r.Matches(proto, Screen.AllScreens.Length, geometry, primary));
+        return rule == null ? -1 : rule.Id;
     }
 
     static string State()
     {
-        return Mode() + "|" + String.Join(";", Screen.AllScreens.Select(s => s.WorkingArea.ToString() + s.Primary + Model(s)));
+        return Mode() + "|" + Topology();
     }
 
     static string Custom(int m)
     {
-        return root + (m == 4 ? "Simulator" : m == 3 ? "Remote" : "Dual") + ".json";
+        return root + Find(m).File + ".json";
+    }
+
+    static void Register()
+    {
+        int proto = Query(16), count = Screen.AllScreens.Length;
+        string shape = Topology();
+        if (Query(8) != 0 || (proto != 0 && proto != 2) || Mode() != -1 || count < 1)
+            throw new Exception("Display setup changed");
+        var rule = new Rule
+        {
+            Id = rules.Select(r => r.Id).DefaultIfEmpty(0).Max() + 1,
+            Protocol = proto,
+            Count = count,
+            Topology = shape,
+            Name = (proto == 2 ? "RDP" : "Local") + " " + count + " · " + Screen.PrimaryScreen.Bounds.Width + "×" + Screen.PrimaryScreen.Bounds.Height,
+            File = "Layout-" + Guid.NewGuid().ToString("N")
+        };
+        Read();
+        rules.Add(rule);
+        if (shape != Topology() || Mode() != rule.Id)
+            throw new Exception("Display setup changed while saving");
+        Capture(rule.Id);
+        WriteJson(settings, rules);
+    }
+
+    static void WriteJson(string path, object value)
+    {
+        File.WriteAllText(path + ".tmp", js.Serialize(value));
+        if (File.Exists(path))
+            File.Replace(path + ".tmp", path, path + ".bak");
+        else
+            File.Move(path + ".tmp", path);
     }
 
     class Snapshot
@@ -230,19 +286,14 @@ class IconHarbor
 
     static void Capture(int m)
     {
-        if (m < 2 || Mode() != m || live.Count < 40 || v.Auto() != 1)
+        if (m < 1 || Mode() != m || live.Count == 0 || v.Auto() != 1)
             throw new Exception("Wait for the desktop to settle");
         var snap = new Snapshot
         {
             state = Signature(),
             items = live.Select(k => new Row { name = k.Key, x = k.Value.X, y = k.Value.Y }).ToArray()
         };
-        string path = Custom(m);
-        File.WriteAllText(path + ".tmp", js.Serialize(snap));
-        if (File.Exists(path))
-            File.Replace(path + ".tmp", path, path + ".bak");
-        else
-            File.Move(path + ".tmp", path);
+        WriteJson(Custom(m), snap);
         if (tray == null)
             Console.WriteLine("Saved " + m + " " + live.Count);
     }
@@ -254,81 +305,54 @@ class IconHarbor
         if (Mode() != mode || mode < 0)
             throw new Exception("Waiting for expected screens");
         Read();
-        if (v.Auto() != 1 || step.X < 40 || step.Y < 40)
+        if (v.Auto() != 1 || step.X <= 0 || step.Y <= 0)
             throw new Exception("Check grid or auto arrange");
         var target = new Dictionary<string, Point>();
         var used = new HashSet<Point>();
         var main = Screen.PrimaryScreen.WorkingArea;
         int cols = main.Width / step.X, rows = main.Height / step.Y;
-        if (!undo && profiles == null && !File.Exists(Custom(mode)))
+        var rule = Find(mode);
+        var path = Custom(mode);
+        bool saved = File.Exists(path);
+        if (undo)
         {
-            if (apply && state == State())
-                Capture(mode);
-            return;
-        }
-
-        if (!undo && File.Exists(Custom(mode)) && !mCustom(mode))
-        {
-            if (mode != 3 || profiles == null)
-                throw new Exception("Geometry changed. Save manually to adopt it.");
-        }
-
-        if (!undo && mCustom(mode))
-        {
-            var snap = js.Deserialize<Snapshot>(File.ReadAllText(Custom(mode)));
-            foreach (var r in snap.items)
-                if (live.ContainsKey(r.name))
-                    target.Add(r.name, new Point(r.x, r.y));
-        }
-        else if (mode == 4)
-        {
-            if (!File.Exists(Custom(4)) && apply && state == State())
-                Capture(4);
-            else
-                Console.WriteLine("Simulator geometry differs, skipped");
-            return;
-        }
-        else if (undo)
-        {
+            if (!rule.AllowUndo)
+                throw new Exception("Undo unavailable");
             foreach (var r in js.Deserialize<Row[]>(File.ReadAllText(backup)))
                 if (live.ContainsKey(r.name))
                     target.Add(r.name, new Point(r.x, r.y));
         }
-        else
+        else if (saved && mCustom(mode))
         {
-            var plan = profiles[mode == 2 ? 1 : 3].items.OrderBy(t => t.x).ThenBy(t => t.y).ToArray();
-            if (mode == 3 && cols * rows < live.Count)
-                throw new Exception("RDP grid too small");
+            foreach (var r in js.Deserialize<Snapshot>(File.ReadAllText(path)).items)
+                if (live.ContainsKey(r.name))
+                    target.Add(r.name, new Point(r.x, r.y));
+        }
+        else if (rule.GridFallback && Screen.AllScreens.Length == 1 && File.Exists(path + ".grid"))
+        {
+            var plan = js.Deserialize<Row[]>(File.ReadAllText(path + ".grid")).OrderBy(t => t.x).ThenBy(t => t.y).ToArray();
+            if (cols * rows < live.Count || plan.Length == 0)
+                throw new Exception("Insufficient grid space");
+            bool fit = plan.Max(r => r.y) < rows && plan.Select(r => new Point(Math.Min(r.x, cols - 1), r.y)).Distinct().Count() == plan.Length;
             foreach (var r in plan)
             {
                 if (!live.ContainsKey(r.name))
                     continue;
-                Rectangle area = mode == 3 || r.screen == "主屏" ? main : Screen.AllScreens.Single(s => !s.Primary).WorkingArea;
-                int x = r.x, y = r.y;
-                if (mode == 3 && cols >= 7 && rows >= 14)
-                    x = Math.Min(x, cols - 1);
-                else if (mode == 3)
-                {
-                    int idx = target.Count;
-                    x = idx / rows;
-                    y = idx % rows;
-                }
-
-                bool leftScreen = area.Left < 0;
-                int dx = leftScreen ? 131 : step.X, dy = leftScreen ? 165 : step.Y;
-                if (mode == 2 && (step.X != 112 || step.Y != 141))
-                    throw new Exception("Grid changed");
-                if (x >= area.Width / dx || y >= area.Height / dy)
-                    throw new Exception("Grid does not fit");
-                Point pt = new Point(area.Left - origin.X + (leftScreen ? 28 : (int)Math.Round(step.X * 0.205)) + dx * x, area.Top - origin.Y + 2 + dy * y);
-                if (!used.Add(pt))
-                    throw new Exception("Repeated position");
-                target.Add(r.name, pt);
+                int x = fit ? Math.Min(r.x, cols - 1) : target.Count / rows;
+                int y = fit ? r.y : target.Count % rows;
+                target.Add(r.name, new Point(main.Left - origin.X + (int)Math.Round(step.X * 0.205) + step.X * x, main.Top - origin.Y + 2 + step.Y * y));
             }
         }
-
+        else if (!saved && rule.FirstCapture && state == State())
+        {
+            if (apply)
+                Capture(mode);
+            return;
+        }
+        else
+            throw new Exception("Geometry changed or no snapshot. Save Layout Now to adopt it.");
         Console.WriteLine("Mode=" + mode + " matched=" + target.Count + " live=" + live.Count);
-        if (target.Count < 40 || state != State())
+        if (target.Count == 0 || state != State())
             throw new Exception("Layout changed or too few matches");
         var diff = target.Keys.Where(k => live[k] != target[k]).ToArray();
         Console.WriteLine("Changes=" + diff.Length);
@@ -341,17 +365,15 @@ class IconHarbor
             return;
         }
 
-        if (!File.Exists(backup) && !File.Exists(Custom(mode)))
+        if (!File.Exists(backup) && !File.Exists(Custom(mode)) && !rule.GridFallback)
             throw new Exception("No backup");
         v.Move(target.Count, target.Keys.Select(k => ids[k]).ToArray(), target.Values.ToArray(), 0x80);
         Thread.Sleep(1200);
-        int bad = 0, left = 0;
+        int bad = 0;
         foreach (var t in target)
         {
             Point actual;
             v.Pos(ids[t.Key], out actual);
-            if (actual.X + origin.X < 0)
-                left++;
             if (actual != t.Value)
             {
                 if (++bad <= 5)
@@ -359,8 +381,8 @@ class IconHarbor
             }
         }
 
-        Console.WriteLine("Left=" + left + " main=" + (target.Count - left) + " mismatch=" + bad);
-        if (!undo && state == State() && !File.Exists(Custom(mode)) && (bad == 0 || mode == 3))
+        Console.WriteLine("Position mismatches=" + bad);
+        if (!undo && state == State() && !File.Exists(Custom(mode)) && (bad == 0 || rule.GridFallback))
         {
             foreach (var k in target.Keys)
             {
@@ -372,7 +394,7 @@ class IconHarbor
             Capture(mode);
         }
 
-        if (bad > 0 && mode != 3)
+        if (bad > 0 && !rule.GridFallback)
             throw new Exception("Position mismatch");
     }
 
@@ -399,7 +421,10 @@ class IconHarbor
 
     static string Label(int m)
     {
-        return m == 2 ? "Dual displays" : m == 3 ? "Remote Desktop" : m == 4 ? "Simulator" : "Waiting for displays";
+        if (m < 1)
+            return "Unregistered";
+        string label = Find(m).Name;
+        return label.Substring(0, Math.Min(32, label.Length));
     }
 
     static volatile bool reset = true;
@@ -477,7 +502,7 @@ class IconHarbor
                 return;
             }
 
-            if (!SafeDelta(moved, missing, added) || live.Count < 40 || live.Values.Distinct().Count() != live.Count)
+            if (!SafeDelta(moved, missing, added) || live.Count == 0 || (known.Count >= 3 && (moved + missing) * 2 > known.Count) || live.Values.Distinct().Count() != live.Count)
             {
                 stable.Clear();
                 if (!warned)
@@ -499,11 +524,7 @@ class IconHarbor
         }
         finally
         {
-            foreach (P ptr in ids.Values)
-                Marshal.FreeCoTaskMem(ptr);
-            ids.Clear();
-            live.Clear();
-            v = null;
+            ClearItems();
         }
     }
 
@@ -526,7 +547,7 @@ class IconHarbor
 
         int m = Mode();
         tray.Text = "IconHarbor · " + Label(m) + (watching ? " · Auto-save" : "");
-        if (m < 2)
+        if (m < 1)
             return;
         if (watching)
         {
@@ -542,7 +563,7 @@ class IconHarbor
         if (tries >= 3)
             return;
         ticks++;
-        if (ticks < (m == 4 ? 10 : 5))
+        if (ticks < Math.Max(1, Find(m).SettleSeconds / 2))
             return;
         ticks = 0;
         tries++;
@@ -557,7 +578,22 @@ class IconHarbor
     static void Manual(string action)
     {
         int m = Mode();
-        if (m < 2 || (action == "undo" && m != 2))
+        if (m < 1 && action == "save")
+        {
+            if (MessageBox.Show("Register this display setup and save its current icon positions?", "IconHarbor", MessageBoxButtons.YesNo) != DialogResult.Yes)
+                return;
+            if (Child("register") == 0)
+            {
+                LoadRules();
+                reset = true;
+                MessageBox.Show("Display setup saved.", "IconHarbor");
+            }
+            else
+                MessageBox.Show("Could not register this setup. Check the log.", "IconHarbor");
+            return;
+        }
+
+        if (m < 1 || (action == "undo" && !Find(m).AllowUndo))
         {
             MessageBox.Show("Wait for a supported display setup.", "IconHarbor");
             return;
@@ -588,9 +624,59 @@ class IconHarbor
         t.Clear();
         if (t.Ready("B") || !SafeDelta(1, 0, 1) || SafeDelta(66, 0, 0) || SafeDelta(0, 20, 0) || SafeDelta(0, 0, 20))
             throw new Exception("Guard");
-        if (Detect(0, 1, "SAM774C", false) != -1 || Detect(0, 1, "SAM72F2", false) != 4 || Detect(0, 1, "SAM7231", false) != 4 || Detect(2, 1, "SAM72F2", false) != 3 || Detect(2, 2, "", true) != -1 || Detect(0, 2, "", true) != 2)
-            throw new Exception("Mode test failed");
-        Log("Self-test passed");
+        var rule = new Rule
+        {
+            Id = 1,
+            Count = 3,
+            Protocol = 0,
+            Topology = "abc"
+        };
+        if (!rule.Matches(0, 3, "abc", "") || rule.Matches(2, 3, "abc", "") || rule.Matches(0, 2, "abc", "") || rule.Matches(0, 3, "xyz", ""))
+            throw new Exception("Routing");
+        using (var icon = TrayIcon())
+            if (icon.Width < 1)
+                throw new Exception("Icon");
+        Console.WriteLine("Self-test passed");
+    }
+
+    static string StartupLink()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "IconHarbor.lnk");
+    }
+
+    static void SetStartup(ToolStripMenuItem item)
+    {
+        try
+        {
+            string file = StartupLink();
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            dynamic link = shell.CreateShortcut(file);
+            if (File.Exists(file))
+            {
+                if (!String.Equals(link.TargetPath, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("Another copy of IconHarbor owns the startup shortcut.");
+                File.Delete(file);
+            }
+            else
+            {
+                link.TargetPath = Application.ExecutablePath;
+                link.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                link.IconLocation = Application.ExecutablePath + ",0";
+                link.Save();
+            }
+        }
+        catch (Exception e)
+        {
+            MessageBox.Show(e.Message, "IconHarbor");
+        }
+
+        item.Checked = File.Exists(StartupLink());
+    }
+
+    static Icon TrayIcon()
+    {
+        int size = Math.Max(16, GetSystemMetrics(49));
+        return new Icon(typeof(IconHarbor).Assembly.GetManifestResourceStream("IconHarbor.ico"), size, size);
     }
 
     static void Watch()
@@ -601,6 +687,7 @@ class IconHarbor
             if (!first)
                 return;
             Application.EnableVisualStyles();
+            using (var logo = TrayIcon())
             using (tray = new NotifyIcon())
             {
                 var menu = new ContextMenuStrip();
@@ -608,6 +695,12 @@ class IconHarbor
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add("Restore Layout", null, (s, e) => Manual("apply"));
                 menu.Items.Add("Save Layout Now", null, (s, e) => Manual("save"));
+                var startup = new ToolStripMenuItem("Start at Sign-in")
+                {
+                    Checked = File.Exists(StartupLink())
+                };
+                startup.Click += (s, e) => SetStartup(startup);
+                menu.Items.Add(startup);
                 var pause = menu.Items.Add("Pause / Resume");
                 pause.Click += (s, e) =>
                 {
@@ -616,14 +709,17 @@ class IconHarbor
                     tray.Text = paused ? "IconHarbor · Paused" : "IconHarbor · Running";
                 };
                 if (File.Exists(backup))
-                    menu.Items.Add("Restore Pre-install Layout (Dual)", null, (s, e) => Manual("undo"));
+                    menu.Items.Add("Restore Pre-install Layout", null, (s, e) => Manual("undo"));
                 menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add("Open Profiles Folder", null, (s, e) => Process.Start("explorer.exe", root));
                 menu.Items.Add("Open Log", null, (s, e) => Process.Start("notepad.exe", "\"" + log + "\""));
                 menu.Items.Add("Exit", null, (s, e) => Application.Exit());
-                tray.Icon = SystemIcons.Application;
+                tray.Icon = logo;
                 tray.Text = "IconHarbor";
                 tray.ContextMenuStrip = menu;
                 tray.Visible = true;
+                if (rules.Count == 0)
+                    tray.ShowBalloonTip(8000, "IconHarbor", "Arrange your icons, then choose Save Layout Now to register this display setup.", ToolTipIcon.Info);
                 Microsoft.Win32.SystemEvents.SessionSwitch += (s, e) =>
                 {
                     if (e.Reason == Microsoft.Win32.SessionSwitchReason.ConsoleConnect || e.Reason == Microsoft.Win32.SessionSwitchReason.RemoteConnect || e.Reason == Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect || e.Reason == Microsoft.Win32.SessionSwitchReason.RemoteDisconnect)
@@ -661,6 +757,20 @@ class IconHarbor
         try
         {
             SetThreadDpiAwarenessContext(new P(-4));
+            Directory.CreateDirectory(root);
+            if (args.Length > 0 && args[0] == "selftest")
+            {
+                SelfTest();
+                return 0;
+            }
+
+            LoadRules();
+            if (args.Length > 0 && args[0] == "register")
+            {
+                Register();
+                return 0;
+            }
+
             if (args.Length == 0)
             {
                 Watch();
@@ -671,22 +781,15 @@ class IconHarbor
             Console.SetOut(buf);
             int m = Mode();
             Console.WriteLine(State());
-            if (args[0] == "selftest")
-            {
-                SelfTest();
-                return 0;
-            }
-
             if (args[0] == "test")
             {
-                if (Detect(0, 1, "SAM774C", false) != -1 || Detect(0, 1, "SAM72F2", false) != 4 || Detect(0, 1, "SAM7231", false) != 4 || Detect(2, 1, "SAM72F2", false) != 3 || Detect(2, 2, "", true) != -1 || Detect(0, 2, "", true) != 2)
-                    throw new Exception("Mode test failed");
-                Log("Routing tests passed " + State());
-                Run(2, false, false);
+                if (m < 1)
+                    throw new Exception("No matching profile");
+                Run(m, false, false);
             }
             else
             {
-                if (m < 2 || args.Length != 2 || m.ToString() != args[1])
+                if (m < 1 || args.Length != 2 || m.ToString() != args[1])
                     return 2;
                 if (args[0] == "save")
                 {
