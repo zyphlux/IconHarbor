@@ -69,6 +69,29 @@ class IconHarbor
     static extern int SHGetNameFromIDList(P id, uint type, [MarshalAs(UnmanagedType.LPWStr)] out string name);
     [DllImport("user32.dll")]
     static extern int GetSystemMetrics(int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterWindowMessage(string name);
+
+    // Explorer reloads cached icon positions when it restarts, so treat that as a new setup.
+    sealed class ShellWatcher : NativeWindow
+    {
+        readonly int created = RegisterWindowMessage("TaskbarCreated");
+        public ShellWatcher()
+        {
+            CreateHandle(new CreateParams());
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == created && created != 0)
+            {
+                reset = true;
+                Log("Explorer restarted");
+            }
+
+            base.WndProc(ref m);
+        }
+    }
     [DllImport("user32.dll")]
     static extern bool ClientToScreen(P w, ref Point pt);
     [ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -117,7 +140,12 @@ class IconHarbor
             P id;
             v.Item(i, out id);
             string path;
-            Marshal.ThrowExceptionForHR(SHGetNameFromIDList(id, 0x80028000, out path));
+            int hr = SHGetNameFromIDList(id, 0x80028000, out path);
+            if (hr < 0)
+            {
+                Marshal.FreeCoTaskMem(id);
+                Marshal.ThrowExceptionForHR(hr);
+            }
             string name = path.StartsWith("::") ? path : Path.GetFileName(path);
             if (name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".url", StringComparison.OrdinalIgnoreCase))
                 name = Path.GetFileNameWithoutExtension(name);
@@ -320,13 +348,13 @@ class IconHarbor
                 throw new Exception("Undo unavailable");
             foreach (var r in js.Deserialize<Row[]>(File.ReadAllText(backup)))
                 if (live.ContainsKey(r.name))
-                    target.Add(r.name, new Point(r.x, r.y));
+                    target[r.name] = new Point(r.x, r.y);
         }
         else if (saved && mCustom(mode))
         {
             foreach (var r in js.Deserialize<Snapshot>(File.ReadAllText(path)).items)
                 if (live.ContainsKey(r.name))
-                    target.Add(r.name, new Point(r.x, r.y));
+                    target[r.name] = new Point(r.x, r.y);
         }
         else if (rule.GridFallback && Screen.AllScreens.Length == 1 && File.Exists(path + ".grid"))
         {
@@ -428,7 +456,7 @@ class IconHarbor
     }
 
     static volatile bool reset = true;
-    static bool paused = false;
+    static bool paused = false, busy;
     static NotifyIcon tray;
     static string last = "";
     static int ticks, tries;
@@ -442,7 +470,17 @@ class IconHarbor
         using (var p = Process.Start(info))
         {
             if (!p.WaitForExit(20000))
+            {
+                try
+                {
+                    p.Kill();
+                }
+                catch
+                {
+                }
+
                 return 1;
+            }
             return p.ExitCode;
         }
     }
@@ -507,7 +545,7 @@ class IconHarbor
                 stable.Clear();
                 if (!warned)
                 {
-                    tray.ShowBalloonTip(6000, "IconHarbor", "Large or ambiguous change detected. Choose Save Layout Now to keep it.", ToolTipIcon.Info);
+                    tray.ShowBalloonTip(6000, "IconHarbor", "Many icons moved at once. Choose Restore Layout to undo it, or Save Layout Now to keep it.", ToolTipIcon.Info);
                     warned = true;
                 }
 
@@ -530,7 +568,7 @@ class IconHarbor
 
     static void Tick()
     {
-        if (paused)
+        if (paused || busy)
             return;
         string s = State();
         if (reset || last != s)
@@ -567,15 +605,36 @@ class IconHarbor
             return;
         ticks = 0;
         tries++;
-        if (Child("apply " + m) == 0)
+        int result = Child("apply " + m);
+        if (result == 0)
         {
             watching = true;
             cooldown = 0;
             tries = 3;
         }
+        else if (tries >= 3 && result == 1)
+            tray.ShowBalloonTip(6000, "IconHarbor", "Could not restore " + Label(m) + ". Choose Restore Layout or check the log.", ToolTipIcon.Warning);
     }
 
     static void Manual(string action)
+    {
+        busy = true;
+        try
+        {
+            ManualCore(action);
+        }
+        catch (Exception e)
+        {
+            Log(e.ToString());
+            MessageBox.Show("Could not complete the operation. See IconHarbor.log.", "IconHarbor");
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    static void ManualCore(string action)
     {
         int m = Mode();
         if (m < 1 && action == "save")
@@ -711,7 +770,7 @@ class IconHarbor
                 if (File.Exists(backup))
                     menu.Items.Add("Restore Pre-install Layout", null, (s, e) => Manual("undo"));
                 menu.Items.Add(new ToolStripSeparator());
-                menu.Items.Add("Open Profiles Folder", null, (s, e) => Process.Start("explorer.exe", root));
+                menu.Items.Add("Open Profiles Folder", null, (s, e) => Process.Start("explorer.exe", "\"" + root.TrimEnd(Path.DirectorySeparatorChar) + "\""));
                 menu.Items.Add("Open Log", null, (s, e) => Process.Start("notepad.exe", "\"" + log + "\""));
                 menu.Items.Add("Exit", null, (s, e) => Application.Exit());
                 tray.Icon = logo;
@@ -726,6 +785,7 @@ class IconHarbor
                         reset = true;
                 };
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => reset = true;
+                var shell = new ShellWatcher();
                 var timer = new System.Windows.Forms.Timer
                 {
                     Interval = 2000
@@ -746,6 +806,7 @@ class IconHarbor
                 Log("Started");
                 Application.Run();
                 timer.Stop();
+                shell.DestroyHandle();
                 tray.Visible = false;
             }
         }
