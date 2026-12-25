@@ -13,20 +13,30 @@ class DrawIcon
         return ColorTranslator.FromHtml("#" + hex);
     }
 
-    static LinearGradientBrush Gradient(string a, string b, int y, int end)
+    static GraphicsPath Round(float x, float y, float w, float h, float r)
     {
-        return new LinearGradientBrush(new Point(0, y), new Point(0, end), C(a), C(b))
-        {
-            WrapMode = WrapMode.TileFlipXY
-        };
+        var p = new GraphicsPath();
+        float d = r * 2;
+        p.AddArc(x, y, d, d, 180, 90);
+        p.AddArc(x + w - d, y, d, d, 270, 90);
+        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        p.AddArc(x, y + h - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
     }
 
-    static void Poly(Graphics g, Brush fill, params int[] coords)
+    static void Fill(Graphics g, Color c, float x, float y, float w, float h, float r)
     {
-        var points = new Point[coords.Length / 2];
-        for (int i = 0; i < points.Length; i++)
-            points[i] = new Point(coords[2 * i], coords[2 * i + 1]);
-        g.FillPolygon(fill, points);
+        using (var p = Round(x, y, w, h, r))
+        using (var b = new SolidBrush(c))
+            g.FillPath(b, p);
+    }
+
+    // Sampler-style preset pads: each pad is a saved display setup, the orange pad is the active one.
+    static void Pad(Graphics g, float x, float y, float w, float r, float lip, string face, string edge)
+    {
+        Fill(g, C(edge), x, y + lip, w, w, r);
+        Fill(g, C(face), x, y, w, w, r);
     }
 
     static Bitmap Render(int size)
@@ -35,70 +45,30 @@ class DrawIcon
         using (var src = new Bitmap(1024, 1024))
         using (var g = Graphics.FromImage(src))
         {
-            g.ScaleTransform(4, 4);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var tile = new GraphicsPath();
-            tile.AddArc(4, 4, 116, 116, 180, 90);
-            tile.AddArc(136, 4, 116, 116, 270, 90);
-            tile.AddArc(136, 136, 116, 116, 0, 90);
-            tile.AddArc(4, 136, 116, 116, 90, 90);
-            tile.CloseFigure();
-            using (var sky = Gradient("174B86", "081437", 0, 230))
-                g.FillPath(sky, tile);
-            g.SetClip(tile);
-            using (var light = new LinearGradientBrush(new Point(10, 0), new Point(110, 0), Color.FromArgb(45, 255, 205, 77), C("FFDF79")))
+            g.ScaleTransform(4, 4);
+            using (var tile = Round(8, 8, 240, 240, 54))
+            using (var bg = new LinearGradientBrush(new PointF(0, 8), new PointF(0, 248), C("202020"), C("0C0C0C")))
+                g.FillPath(bg, tile);
+            string[,] dark = { { "2E2E2E", "060606" } }, bone = { { "E9E9E4", "9E9E98" } }, orange = { { "FF5A1F", "A8360C" } };
+            if (tiny)
             {
-                Poly(g, light, 16, 49, 96, 78, 96, 93, 16, 119);
-                g.TranslateTransform(256, 0);
-                g.ScaleTransform(-1, 1);
-                Poly(g, light, 16, 49, 96, 78, 96, 93, 16, 119);
-                g.ResetTransform();
-                g.ScaleTransform(4, 4);
+                // Four large pads stay legible at 16-24 pixels.
+                var map = new[] { bone, orange, dark, bone };
+                for (int i = 0; i < 4; i++)
+                    Pad(g, 40 + (i % 2) * 96, 36 + (i / 2) * 96, 80, 16, 8, map[i][0, 0], map[i][0, 1]);
+            }
+            else
+            {
+                // The right column holds the bone function keys; one pad is lit.
+                var map = new[] { dark, dark, bone, dark, dark, orange, dark, dark, bone };
+                for (int i = 0; i < 9; i++)
+                    Pad(g, 46 + (i % 3) * 58, 40 + (i / 3) * 58, 48, 10, 6, map[i][0, 0], map[i][0, 1]);
+                using (var led = new SolidBrush(C("FF5A1F")))
+                    g.FillEllipse(led, 205, 209, 10, 10);
+                Fill(g, Color.FromArgb(89, C("E9E9E4")), 46, 211, 36, 6, 3);
             }
 
-            using (var gold = Gradient("FFF9BA", "FFAA23", 65, 103))
-                g.FillRectangle(gold, tiny ? 107 : 111, 69, tiny ? 42 : 34, 32);
-            Poly(g, Brushes.White, 85, 61, 128, 29, 171, 61);
-            if (!tiny)
-                g.FillEllipse(Brushes.White, 122, 25, 12, 12);
-            Poly(g, Brushes.White, 104, 111, 152, 111, 172, 207, 84, 207);
-            if (!tiny)
-                using (var shade = new SolidBrush(C("B3DCFA")))
-                    Poly(g, shade, 137, 112, 152, 112, 172, 207, 143, 207);
-            Poly(g, Brushes.White, 82, 107, 174, 107, 166, 122, 90, 122);
-            if (!tiny)
-            {
-                using (var navy = new SolidBrush(C("123561")))
-                {
-                    g.FillEllipse(navy, 120, 133, 16, 16);
-                    g.FillRectangle(navy, 120, 141, 16, 13);
-                }
-            }
-
-            var back = new GraphicsPath();
-            back.AddBezier(-5, 188, 98, 241, 163, 130, 261, 168);
-            back.AddLine(261, 168, 261, 260);
-            back.AddLine(261, 260, -5, 260);
-            back.CloseFigure();
-            using (var sea = Gradient("54FAEC", "1080E7", 151, 236))
-                g.FillPath(sea, back);
-            var front = new GraphicsPath();
-            front.AddBezier(-4, 174, 83, 132, 161, 252, 260, 182);
-            front.AddLine(260, 182, 260, 260);
-            front.AddLine(260, 260, -4, 260);
-            front.CloseFigure();
-            using (var sea = new LinearGradientBrush(new Point(-10, 155), new Point(268, 264), C("51FFDF"), C("0397D4")))
-                g.FillPath(sea, front);
-            var crest = new GraphicsPath();
-            crest.AddBezier(15, 201, 99, 171, 146, 266, 252, 206);
-            crest.AddLine(252, 206, 252, 260);
-            crest.AddLine(252, 260, 15, 260);
-            crest.CloseFigure();
-            using (var deep = Gradient("0C8CE2", "1355BF", 190, 254))
-                g.FillPath(deep, crest);
-            g.ResetClip();
-            using (var border = new Pen(Color.FromArgb(90, 149, 229, 255), tiny ? 6 : 2))
-                g.DrawPath(border, tile);
             var result = new Bitmap(size, size);
             using (var r = Graphics.FromImage(result))
             {
