@@ -6,7 +6,9 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -24,6 +26,7 @@ use crate::display::{self, Display};
 use crate::engine::{Fail, Outcome};
 use crate::i18n::{is_zh, q, tr};
 use crate::profiles::{self, Rule, Scope, Settings};
+use crate::release::{self, Release};
 use crate::trf;
 use crate::util::{log, Wide};
 
@@ -37,6 +40,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_SHOW_MAIN: u32 = WM_APP + 3;
 /// Sent by a newer copy that is about to replace this one.
 pub const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 4;
+/// A release check or download finished on its worker thread.
+const WM_RELEASE: u32 = WM_APP + 5;
 const TIMER_TICK: usize = 1;
 
 // Tray menu ids.
@@ -46,6 +51,7 @@ const M_PAUSE_HOUR: usize = 3;
 const M_PAUSE: usize = 4;
 const M_RESUME: usize = 5;
 const M_EXIT: usize = 6;
+const M_UPDATE: usize = 7;
 
 // Window "···" menu ids.
 const W_FOLDER: i32 = 1;
@@ -56,6 +62,8 @@ const W_PAUSE: i32 = 5;
 const W_RESUME: i32 = 6;
 const W_ABOUT: i32 = 7;
 const W_EXIT: i32 = 8;
+const W_CHECK: i32 = 9;
+const W_AUTO_CHECK: i32 = 10;
 
 // Tones shared with the Slint file.
 const NEUTRAL: i32 = 0;
@@ -162,7 +170,30 @@ enum Pending {
     Job(Job),
     Delete(i32),
     Startup,
+    /// Open a release page in the browser.
+    OpenPage(String),
     Nothing,
+}
+
+/// Results sent back from the release worker thread.
+enum ReleaseMsg {
+    Checked(bool, Result<Option<Release>, String>),
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// Online update state: what was found and what is running.
+struct Updates {
+    tx: Sender<ReleaseMsg>,
+    rx: Receiver<ReleaseMsg>,
+    found: Option<Release>,
+    /// `Some(manual)` while a check runs.
+    checking: Option<bool>,
+    downloading: bool,
+    /// When the downloaded copy was started; it stops this process once it takes over.
+    installing: Option<Instant>,
+    next_check: Instant,
+    announced: Option<crate::update::Version>,
+    key: String,
 }
 
 enum Plan {
@@ -196,6 +227,7 @@ struct App {
     icon_small: HICON,
     load_error: Option<String>,
     placed: bool,
+    updates: Updates,
 }
 
 thread_local! {
@@ -453,6 +485,7 @@ impl App {
             log(&format!("Change {}|{}", matched.unwrap_or(-1), self.disp.topology()));
         }
         self.drive();
+        self.schedule_check();
         self.refresh();
     }
 
@@ -955,6 +988,7 @@ impl App {
         ui.set_busy(self.busy.as_ref().is_some_and(|j| j.manual()));
         self.push_rows(view.similar);
         self.push_menu();
+        self.push_updates();
 
         let tip = match &view.pill {
             Some((p, _)) => format!("IconHarbor · {} · {}", crate::util::clip(&view.title, 60), p),
@@ -1017,13 +1051,26 @@ impl App {
             entries.push((W_PAUSE_HOUR, tr("Pause for 1 hour", "暂停 1 小时"), true));
             entries.push((W_PAUSE, tr("Pause until resumed", "暂停，直到手动继续"), false));
         }
+        let checking = self.updates.checking.is_some();
+        entries.push((W_CHECK, if checking { tr("Checking for updates…", "正在检查更新…") } else { tr("Check for updates", "检查更新") }, true));
+        entries.push((W_AUTO_CHECK, tr("Check for updates automatically", "自动检查更新"), false));
         entries.push((W_ABOUT, tr("About IconHarbor", "关于 IconHarbor"), true));
         entries.push((W_EXIT, tr("Exit IconHarbor", "退出 IconHarbor"), false));
-        let key = entries.iter().map(|e| e.0.to_string()).collect::<Vec<_>>().join(",");
+        let auto = self.settings.check_for_updates;
+        let key = format!("{}|{checking}|{auto}", entries.iter().map(|e| e.0.to_string()).collect::<Vec<_>>().join(","));
         if key != self.menu_key {
             self.menu_key = key;
             self.ui.set_menu_entries(model(
-                entries.into_iter().map(|(id, label, sep)| MenuEntry { id, label: ss(label), separator_before: sep }).collect(),
+                entries
+                    .into_iter()
+                    .map(|(id, label, sep)| MenuEntry {
+                        id,
+                        label: ss(label),
+                        separator_before: sep,
+                        checkable: id == W_AUTO_CHECK,
+                        checked: id == W_AUTO_CHECK && auto,
+                    })
+                    .collect(),
             ));
         }
     }
@@ -1127,6 +1174,175 @@ impl App {
 
     fn notify(&mut self, text: &str) {
         self.dialog("IconHarbor", text, tr("OK", "好"), false, false, Pending::Nothing);
+    }
+
+    /// Starts the daily release check when it is due.
+    fn schedule_check(&mut self) {
+        let u = &mut self.updates;
+        if let Some(t) = u.installing {
+            if t.elapsed() > Duration::from_secs(30) {
+                // The downloaded copy did not take over; let the user try again.
+                log("The downloaded update did not take over");
+                u.installing = None;
+            }
+        }
+        if self.settings.check_for_updates && u.checking.is_none() && !u.downloading && u.installing.is_none() && Instant::now() >= u.next_check {
+            self.check_release(false);
+        }
+    }
+
+    fn check_release(&mut self, manual: bool) {
+        let u = &mut self.updates;
+        if u.checking.is_some() || u.downloading || u.installing.is_some() {
+            return;
+        }
+        u.checking = Some(manual);
+        let tx = u.tx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            release::cleanup();
+            let result = release::check();
+            let _ = tx.send(ReleaseMsg::Checked(manual, result));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_RELEASE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn download_release(&mut self) {
+        let u = &mut self.updates;
+        let Some(r) = u.found.clone() else { return };
+        if u.downloading || u.installing.is_some() || u.checking.is_some() {
+            return;
+        }
+        log(&format!("Downloading version {}", crate::update::show(r.version)));
+        u.downloading = true;
+        let tx = u.tx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = release::download(&r);
+            let _ = tx.send(ReleaseMsg::Downloaded(result));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_RELEASE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// The release the window and tray offer, unless the user skipped it.
+    fn offered(&self) -> Option<&Release> {
+        let skipped = crate::update::parse(&self.settings.skipped_update);
+        self.updates.found.as_ref().filter(|r| r.version != skipped)
+    }
+
+    fn release_page(&self) -> String {
+        self.updates.found.as_ref().map(|r| r.page.clone()).unwrap_or_else(|| release::RELEASES.into())
+    }
+
+    /// Handles a worker result, telling the user in the window when needed.
+    fn release_done(&mut self, msg: ReleaseMsg) {
+        let now = Instant::now();
+        let current = crate::update::show(crate::update::current());
+        // A message, and whether to offer the release page with it.
+        let reply: Option<(String, bool)> = match msg {
+            ReleaseMsg::Checked(manual, Ok(Some(r))) => {
+                self.updates.checking = None;
+                self.updates.next_check = now + Duration::from_secs(24 * 3600);
+                let v = crate::update::show(r.version);
+                if manual && self.settings.skipped_update == v {
+                    self.settings.skipped_update.clear();
+                    profiles::save_settings(&self.settings);
+                }
+                if self.updates.found.as_ref().map(|f| f.version) != Some(r.version) {
+                    log(&format!("Version {v} is available"));
+                }
+                self.updates.found = Some(r);
+                let offered = self.offered().map(|r| r.version);
+                if !manual && offered.is_some() && self.updates.announced != offered {
+                    self.updates.announced = offered;
+                    self.balloon(
+                        &trf!("IconHarbor {} is available", "IconHarbor {} 已发布", v),
+                        tr("Click here to open IconHarbor and update. Your saved setups are kept.", "点这里打开 IconHarbor 进行更新，保存的布局都会保留。"),
+                    );
+                }
+                None
+            }
+            ReleaseMsg::Checked(manual, Ok(None)) => {
+                self.updates.checking = None;
+                self.updates.found = None;
+                self.updates.next_check = now + Duration::from_secs(24 * 3600);
+                manual.then(|| (trf!("IconHarbor is up to date (version {}).", "IconHarbor 已经是最新版本（{}）。", current), false))
+            }
+            ReleaseMsg::Checked(manual, Err(e)) => {
+                self.updates.checking = None;
+                self.updates.next_check = now + Duration::from_secs(3600);
+                log(&format!("Update check failed: {e}"));
+                manual.then(|| (trf!("Could not check for updates.\n\n{}", "无法检查更新。\n\n{}", e), true))
+            }
+            ReleaseMsg::Downloaded(Ok(path)) => {
+                self.updates.downloading = false;
+                log(&format!("Starting the downloaded update {}", path.display()));
+                match std::process::Command::new(&path).current_dir(path.parent().unwrap_or(&path)).spawn() {
+                    Ok(_) => {
+                        // The new copy stops this one and replaces its file (see `update::take_over`).
+                        self.updates.installing = Some(now);
+                        None
+                    }
+                    Err(e) => Some((trf!("Could not start the update.\n\n{}", "无法启动更新。\n\n{}", e), true)),
+                }
+            }
+            ReleaseMsg::Downloaded(Err(e)) => {
+                self.updates.downloading = false;
+                log(&format!("Update download failed: {e}"));
+                Some((trf!("Could not download the update.\n\n{}", "无法下载更新。\n\n{}", e), true))
+            }
+        };
+        match reply {
+            Some((text, false)) => self.notify(&text),
+            Some((text, true)) => {
+                let page = self.release_page();
+                self.dialog(
+                    tr("Update", "更新"),
+                    &format!("{text}\n\n{}", tr("Open the release page to download it yourself?", "要打开发布页面手动下载吗？")),
+                    tr("Open release page", "打开发布页面"),
+                    true,
+                    false,
+                    Pending::OpenPage(page),
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Show or hide the update banner.
+    fn push_updates(&mut self) {
+        let u = &self.updates;
+        let offered = self.offered().map(|r| r.version);
+        let key = format!("{:?}|{:?}|{}|{}", offered, u.checking, u.downloading, u.installing.is_some());
+        if key == self.updates.key {
+            return;
+        }
+        let ui = &self.ui;
+        ui.set_update_visible(offered.is_some());
+        if let Some(v) = offered {
+            let v = crate::update::show(v);
+            let text = if u.installing.is_some() {
+                trf!("Installing IconHarbor {}…", "正在安装 IconHarbor {}…", v)
+            } else if u.downloading {
+                trf!("Downloading IconHarbor {}…", "正在下载 IconHarbor {}…", v)
+            } else {
+                trf!(
+                    "IconHarbor {} is available. You have {}.",
+                    "IconHarbor {} 已发布，当前是 {}。",
+                    v,
+                    crate::update::show(crate::update::current())
+                )
+            };
+            ui.set_update_text(ss(&text));
+            let idle = !u.downloading && u.installing.is_none();
+            ui.set_update_go_enabled(idle && u.checking.is_none());
+            ui.set_update_skip_enabled(idle);
+        }
+        self.updates.key = key;
     }
 
     fn tray(&mut self, msg: NOTIFY_ICON_MESSAGE) {
@@ -1273,6 +1489,11 @@ impl App {
             let open = Wide::new(tr("Open IconHarbor", "打开 IconHarbor"));
             let _ = AppendMenuW(menu, MF_STRING, M_OPEN, open.pcwstr());
             let _ = SetMenuDefaultItem(menu, M_OPEN as u32, 0);
+            if let Some(r) = self.offered() {
+                let t = Wide::new(&trf!("Update to version {}", "更新到 {} 版", crate::update::show(r.version)));
+                let busy = self.updates.downloading || self.updates.installing.is_some() || self.updates.checking.is_some();
+                let _ = AppendMenuW(menu, if busy { MF_STRING | MF_GRAYED } else { MF_STRING }, M_UPDATE, t.pcwstr());
+            }
             if let Some(r) = self.matched() {
                 if !self.paused() && (r.snapshot_path().exists() || r.grid_fallback) {
                     let t = Wide::new(tr("Restore icons", "恢复图标位置"));
@@ -1422,6 +1643,13 @@ fn menu_command(hwnd: HWND, cmd: usize) {
         M_RESUME => {
             with_app(|a| a.set_pause(Pause::Off));
         }
+        M_UPDATE => {
+            open_window();
+            with_app(|a| {
+                a.download_release();
+                a.refresh();
+            });
+        }
         M_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -1459,6 +1687,22 @@ fn window_menu(id: i32) {
         }
         W_RESUME => {
             with_app(|a| a.set_pause(Pause::Off));
+        }
+        W_CHECK => {
+            with_app(|a| {
+                a.check_release(true);
+                a.refresh();
+            });
+        }
+        W_AUTO_CHECK => {
+            with_app(|a| {
+                a.settings.check_for_updates = !a.settings.check_for_updates;
+                profiles::save_settings(&a.settings);
+                if a.settings.check_for_updates {
+                    a.updates.next_check = Instant::now();
+                }
+                a.tick();
+            });
         }
         W_ABOUT => {
             with_app(|a| a.ui.set_about_visible(true));
@@ -1522,8 +1766,28 @@ fn dialog_done(ok: bool) {
                 }
                 a.ui.set_startup(matches!(crate::startup::state(), crate::startup::State::On));
             }
+            Some(Pending::OpenPage(page)) => shell_open(&page),
             _ => {}
         }
+    });
+}
+
+/// The update banner's buttons.
+fn update_clicked(i: i32) {
+    with_app(|a| {
+        match i {
+            0 => a.download_release(),
+            1 => shell_open(&a.release_page()),
+            2 => {
+                if let Some(r) = &a.updates.found {
+                    a.settings.skipped_update = crate::update::show(r.version);
+                    log(&format!("Skipped version {}", a.settings.skipped_update));
+                    profiles::save_settings(&a.settings);
+                }
+            }
+            _ => {}
+        }
+        a.refresh();
     });
 }
 
@@ -1552,6 +1816,9 @@ fn set_strings(ui: &MainWindow) {
         "为每套屏幕记住桌面图标的位置，接回这套屏幕时把图标放回原位。布局只保存在这台电脑上。",
     )));
     t.set_close(ss(tr("Close", "关闭")));
+    t.set_update_now(ss(tr("Update now", "立即更新")));
+    t.set_whats_new(ss(tr("What's new", "更新内容")));
+    t.set_skip_version(ss(tr("Skip this version", "跳过这个版本")));
 }
 
 fn apply_theme(ui: &MainWindow) {
@@ -1608,6 +1875,7 @@ fn wire(ui: &MainWindow) {
     ui.on_toggle_startup(startup_toggled);
     ui.on_menu(window_menu);
     ui.on_dialog_done(dialog_done);
+    ui.on_update(update_clicked);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1648,6 +1916,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SHOW_MAIN => {
             open_window();
+            LRESULT(0)
+        }
+        WM_RELEASE => {
+            with_app(|a| {
+                while let Ok(m) = a.updates.rx.try_recv() {
+                    a.release_done(m);
+                }
+                a.refresh();
+            });
             LRESULT(0)
         }
         WM_EXIT_FOR_UPDATE => {
@@ -1710,6 +1987,8 @@ pub fn run() {
             }
             return;
         }
+        // Only the tray instance may remove the download; a second launch could race the installer.
+        release::cleanup();
         crate::shell::init_com();
         allow_dark_menus();
         // Software Skia: no GPU driver dependency, which matters in Remote Desktop sessions.
@@ -1775,6 +2054,21 @@ pub fn run() {
             icon_small: small,
             load_error: None,
             placed: false,
+            updates: {
+                let (tx, rx) = channel();
+                Updates {
+                    tx,
+                    rx,
+                    found: None,
+                    checking: None,
+                    downloading: false,
+                    installing: None,
+                    // Let the screens settle and icons be restored before going online.
+                    next_check: Instant::now() + Duration::from_secs(20),
+                    announced: None,
+                    key: String::new(),
+                }
+            },
         };
         app.reload_rules();
         app.tray(NIM_ADD);

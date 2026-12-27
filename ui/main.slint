@@ -35,6 +35,9 @@ export struct MenuEntry {
     id: int,
     label: string,
     separator-before: bool,
+    // Shows a check mark slot; `checked` fills it.
+    checkable: bool,
+    checked: bool,
 }
 
 // Windows accent colours, read from the system by Rust.
@@ -103,6 +106,9 @@ export global T {
     in property <string> about-title;
     in property <string> about-text;
     in property <string> close;
+    in property <string> update-now;
+    in property <string> whats-new;
+    in property <string> skip-version;
 }
 
 component AccentButton inherits Rectangle {
@@ -465,20 +471,40 @@ component RowHeader inherits Rectangle {
 
 component MenuRow inherits Rectangle {
     in property <string> text;
+    in property <bool> checkable;
+    in property <bool> checked;
     callback clicked;
     height: 34px;
     border-radius: 4px;
     background: ta.has-hover ? Tok.hover : transparent;
+    // The role must be constant; checkable rows report their state through accessible-checked.
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
     accessible-action-default => { root.clicked(); }
     Text {
         accessible-role: none;
         x: 12px;
+        width: parent.width - 48px;
         text: root.text;
         color: Tok.text;
         font-size: 14px;
         vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.checkable && root.checked: Path {
+        accessible-role: none;
+        x: parent.width - 28px;
+        y: (parent.height - 12px) / 2;
+        width: 14px;
+        height: 12px;
+        viewbox-width: 14;
+        viewbox-height: 12;
+        commands: "M 1 6.5 L 5 10.5 L 13 1.5";
+        stroke: Tok.accent;
+        stroke-width: 2px;
+        fill: transparent;
     }
     ta := TouchArea { clicked => { root.clicked(); } }
 }
@@ -531,6 +557,12 @@ export component MainWindow inherits Window {
     in property <bool> dialog-cancel;
     in property <bool> dialog-danger;
     in-out property <bool> about-visible;
+
+    // Update banner.
+    in property <bool> update-visible;
+    in property <string> update-text;
+    in property <bool> update-go-enabled: true;
+    in property <bool> update-skip-enabled: true;
     // A dialog is open: everything behind it is disabled for mouse, keyboard and assistive tools.
     property <bool> blocked: root.dialog-visible || root.about-visible;
 
@@ -541,6 +573,8 @@ export component MainWindow inherits Window {
     callback toggle-startup(bool);
     callback menu(int);
     callback dialog-done(bool);
+    // 0 update now, 1 what's new, 2 skip this version.
+    callback update(int);
 
     // Test hook: ICONHARBOR_THEME=dark|light.
     public function force-scheme(dark: bool) {
@@ -557,6 +591,50 @@ export component MainWindow inherits Window {
                 padding: 16px;
                 padding-bottom: 8px;
                 spacing: 16px;
+
+                // A new release is out.
+                if root.update-visible: Rectangle {
+                    background: Tok.card;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Tok.stroke;
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: 3px;
+                        background: Tok.accent;
+                    }
+                    HorizontalLayout {
+                        padding: 12px;
+                        padding-left: 18px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-text;
+                            color: Tok.text;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        TextButton {
+                            enabled: root.update-skip-enabled && !root.blocked;
+                            text: T.skip-version;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.update(2); }
+                        }
+                        TextButton {
+                            enabled: !root.blocked;
+                            text: T.whats-new;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.update(1); }
+                        }
+                        AccentButton {
+                            enabled: root.update-go-enabled && !root.blocked;
+                            text: T.update-now;
+                            clicked => { root.update(0); }
+                        }
+                    }
+                }
 
                 // Hero card: monitor stage, status, actions.
                 Rectangle {
@@ -831,6 +909,8 @@ export component MainWindow inherits Window {
                             }
                             MenuRow {
                                 text: m.label;
+                                checkable: m.checkable;
+                                checked: m.checked;
                                 clicked => {
                                     // Read the entry before closing: closing destroys the rows.
                                     root.menu(m.id);

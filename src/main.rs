@@ -6,6 +6,7 @@ mod display;
 mod engine;
 mod i18n;
 mod profiles;
+mod release;
 mod shell;
 mod startup;
 mod update;

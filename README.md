@@ -13,7 +13,11 @@ IconHarbor saves Windows desktop icon positions for each display setup. Give you
 
 ## Updating
 
-Run the new `IconHarbor.exe` from wherever you downloaded it. If it is newer than the installed copy (the one running, or else the one **Start at sign-in** points to), it closes that copy, replaces its file in the same folder, starts it again and shows a notification. The old file is deleted, **Start at sign-in** keeps working and saved setups are unchanged. This also updates the 1.x C# version. You can then delete the downloaded file.
+IconHarbor checks GitHub for a new release about 20 seconds after it starts and then once a day. When one is out, a notification appears and a banner at the top of the window offers **Update now**, **What's new** and **Skip this version**. The tray menu also offers the update. **Update now** downloads `IconHarbor.exe` from the release into `%LOCALAPPDATA%\IconHarbor\Update`, checks its size, SHA-256 digest and file version, and runs it, which updates the installed copy as described below. The download folder is removed once the updated copy is running. Turn off **More → Check for updates automatically** to stop the daily check, or use **More → Check for updates** at any time. The check only reads the public release information from `api.github.com` and uses the Windows proxy settings.
+
+Release tags must match the version in `Cargo.toml` (for example `v2.1.0`) and each release needs an `IconHarbor.exe` asset.
+
+To update by hand, run the new `IconHarbor.exe` from wherever you downloaded it. If it is newer than the installed copy (the one running, or else the one **Start at sign-in** points to), it closes that copy, replaces its file in the same folder, starts it again and shows a notification. The old file is deleted, **Start at sign-in** keeps working and saved setups are unchanged. This also updates the 1.x C# version. You can then delete the downloaded file.
 
 Running the same or an older version only opens the window of the copy that is already running. If the file cannot be replaced, for example in a folder that needs administrator rights, a message explains why and the downloaded copy runs from its own folder instead.
 
@@ -64,4 +68,4 @@ The window is built with [Slint](https://slint.dev) (Fluent style, Skia renderer
 
 ## Artwork
 
-The icon is a panel of preset pads in the style of hardware samplers. Each pad stands for a saved display setup, and the orange pad is the one in use. It has 11 sizes from 16 to 256 pixels. Sizes up to 24 pixels use a simpler 2×2 panel. To regenerate the artwork, compile `assets/DrawIcon.cs` with the .NET Framework C# compiler and run the resulting program from the assets directory. Run the build script again to embed the updated icon.
+The icon is a deck of saved layouts: a desktop card with its icons in front of another setup's card, and a teal badge for restoring them. The source is `assets/IconHarbor.svg`; the tray sizes (16, 20, 24 and 32 pixels) are hand-tuned in `assets/IconHarbor-<size>.svg` so they stay sharp. To regenerate `IconHarbor.ico` (11 sizes from 16 to 256 pixels) and `IconHarbor.png`, install Python with Playwright (`pip install playwright`) and run `python assets/make_icon.py`; it renders through the installed Microsoft Edge. Run the build script again to embed the updated icon.
