@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Hand-tuned 32 px (200% tray). -->
+  <defs>
+    <linearGradient id="b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7A82FF"/><stop offset="1" stop-color="#4A46D6"/></linearGradient>
+    <linearGradient id="f" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#D8EAFF"/><stop offset="1" stop-color="#A2C6FD"/></linearGradient>
+    <linearGradient id="t" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2CD3B8"/><stop offset="1" stop-color="#0A8A7E"/></linearGradient>
+  </defs>
+  <rect x="7.5" y="2.5" width="23" height="16" rx="3" fill="url(#b)" stroke="#3E38B8"/>
+  <rect x="24" y="5" width="4" height="4" rx="1" fill="#C3C6FF"/>
+  <rect x="1.5" y="8.5" width="23" height="21" rx="3" fill="url(#f)" stroke="#4D7ED9"/>
+  <rect x="4" y="12" width="5" height="5" rx="1.2" fill="#3B33C4"/>
+  <rect x="11" y="12" width="5" height="5" rx="1.2" fill="#F96828"/>
+  <rect x="4" y="19" width="5" height="5" rx="1.2" fill="#3B33C4"/>
+  <rect x="4" y="26" width="10" height="1" fill="#2D4A8A" fill-opacity=".35"/>
+  <circle cx="23.5" cy="23.5" r="7.5" fill="url(#t)"/>
+  <path d="M20.29 25.79A3.97 3.97 0 1 0 20.9 20.44" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+  <polygon points="18.8,22.8 19.2,18.6 22.9,21.8" fill="#fff"/>
+</svg>

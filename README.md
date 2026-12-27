@@ -55,4 +55,4 @@ To remove IconHarbor, uncheck **Start at sign-in**, choose **Exit** from the tra
 
 ## Artwork
 
-The icon is a panel of preset pads in the style of hardware samplers. Each pad stands for a saved display setup, and the orange pad is the one in use. It has 11 sizes from 16 to 256 pixels. Sizes up to 24 pixels use a simpler 2×2 panel. To regenerate the artwork, compile `assets/DrawIcon.cs` with the .NET Framework C# compiler and run the resulting program from the assets directory. Run the build script again to embed the updated icon.
+The icon is a deck of saved layouts: a desktop card with its icons in front of another setup's card, and a teal badge for restoring them. The source is `assets/IconHarbor.svg`; the tray sizes (16, 20, 24 and 32 pixels) are hand-tuned in `assets/IconHarbor-<size>.svg` so they stay sharp. To regenerate `IconHarbor.ico` (11 sizes from 16 to 256 pixels) and `IconHarbor.png`, install Python with Playwright (`pip install playwright`) and run `python assets/make_icon.py`; it renders through the installed Microsoft Edge. Run the build script again to embed the updated icon.
