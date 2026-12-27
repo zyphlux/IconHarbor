@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Hand-tuned 16 px (100% tray): cards and tiles on whole pixels, badge kept as large as possible. -->
+  <g shape-rendering="crispEdges">
+    <rect x="4" y="0" width="12" height="9" fill="#3E38B8"/>
+    <rect x="5" y="1" width="10" height="7" fill="#5B5CF0"/>
+    <rect x="12" y="2" width="2" height="2" fill="#B9BCFF"/>
+    <rect x="0" y="4" width="12" height="11" fill="#4D7ED9"/>
+    <rect x="1" y="5" width="10" height="9" fill="#C2DBFF"/>
+    <rect x="2" y="6" width="3" height="3" fill="#3B33C4"/>
+    <rect x="6" y="6" width="3" height="3" fill="#F96828"/>
+    <rect x="2" y="10" width="3" height="3" fill="#3B33C4"/>
+  </g>
+  <circle cx="12" cy="12" r="4" fill="#0E9F8C"/>
+  <path d="M10.55 13.2A2 2 0 1 0 10.9 10.45" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/>
+  <polygon points="9.55,11.75 9.75,9.55 11.95,11.1" fill="#fff"/>
+</svg>
