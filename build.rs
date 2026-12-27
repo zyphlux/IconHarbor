@@ -40,4 +40,7 @@ END
     );
     std::fs::write(&out, rc).unwrap();
     embed_resource::compile(&out, embed_resource::NONE).manifest_required().unwrap();
+
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+    slint_build::compile_with_config("ui/main.slint", config).unwrap();
 }
