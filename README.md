@@ -13,7 +13,11 @@ IconHarbor saves Windows desktop icon positions for each display setup. Give you
 
 ## Updating
 
-Run the new `IconHarbor.exe` from wherever you downloaded it. If it is newer than the installed copy (the one running, or else the one **Start at sign-in** points to), it closes that copy, replaces its file in the same folder, starts it again and shows a notification. The old file is deleted, **Start at sign-in** keeps working and saved setups are unchanged. This also updates the 1.x C# version. You can then delete the downloaded file.
+IconHarbor checks GitHub for a new release about 20 seconds after it starts and then once a day. When one is out, a notification appears and the window shows **Update now**, **What's new** and **Skip this version**. The tray menu also offers the update. **Update now** downloads `IconHarbor.exe` from the release into `%LOCALAPPDATA%\IconHarbor\Update`, checks its size, SHA-256 digest and file version, and runs it, which updates the installed copy as described below. The download folder is removed once the updated copy is running. Turn off **Check for updates automatically** to stop the daily check, or use **Check now** at any time. The check only reads the public release information from `api.github.com` and uses the Windows proxy settings.
+
+Release tags must match the version in `Cargo.toml` (for example `v2.1.0`) and each release needs an `IconHarbor.exe` asset.
+
+To update by hand, run the new `IconHarbor.exe` from wherever you downloaded it. If it is newer than the installed copy (the one running, or else the one **Start at sign-in** points to), it closes that copy, replaces its file in the same folder, starts it again and shows a notification. The old file is deleted, **Start at sign-in** keeps working and saved setups are unchanged. This also updates the 1.x C# version. You can then delete the downloaded file.
 
 Running the same or an older version only opens the window of the copy that is already running. If the file cannot be replaced, for example in a folder that needs administrator rights, a message explains why and the downloaded copy runs from its own folder instead.
 

@@ -34,7 +34,7 @@ pub fn current() -> Version {
     parse(env!("CARGO_PKG_VERSION"))
 }
 
-fn parse(s: &str) -> Version {
+pub fn parse(s: &str) -> Version {
     let mut it = s.split('.').map(|p| p.trim().parse::<u16>().unwrap_or(0));
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
