@@ -229,14 +229,30 @@ pub fn load_snapshot(rule: &Rule) -> Option<Snapshot> {
 }
 
 /// Settings owned by the tray process.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Settings {
     /// Display keys (see `Display::key`) the user chose to ignore.
     #[serde(default)]
     pub ignored: Vec<String>,
+    /// Look for a new release on GitHub once a day.
+    #[serde(default = "yes")]
+    pub check_for_updates: bool,
+    /// A release the user chose to skip, such as `2.1.0`. It is not announced again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub skipped_update: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { ignored: Vec::new(), check_for_updates: true, skipped_update: String::new(), extra: BTreeMap::new() }
+    }
 }
 
 pub fn load_settings() -> Settings {

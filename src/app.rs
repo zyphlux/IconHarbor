@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::{w, PCWSTR};
@@ -22,6 +24,7 @@ use crate::display::{self, Display};
 use crate::engine::{Fail, Outcome};
 use crate::i18n::{q, tr};
 use crate::profiles::{self, Rule, Scope, Settings};
+use crate::release::{self, Release};
 use crate::trf;
 use crate::util::{log, wide, Wide};
 
@@ -30,6 +33,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_SHOW_MAIN: u32 = WM_APP + 3;
 /// Sent by a newer copy that is about to replace this one.
 pub const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 4;
+/// A release check or download finished on its worker thread.
+const WM_RELEASE: u32 = WM_APP + 5;
 const TIMER_TICK: usize = 1;
 
 // Control ids.
@@ -54,6 +59,14 @@ const ID_LOG: i32 = 152;
 const ID_PREINSTALL: i32 = 153;
 const ID_EMPTY: i32 = 154;
 const ID_HINT: i32 = 155;
+const ID_UPD_TEXT: i32 = 160;
+const ID_UPD_GO: i32 = 161;
+const ID_UPD_NOTES: i32 = 162;
+const ID_UPD_SKIP: i32 = 163;
+const ID_AUTO_CHECK: i32 = 164;
+const ID_CHECK_NOW: i32 = 165;
+const ID_VERSION: i32 = 166;
+const UPDATE_ROW: [i32; 4] = [ID_UPD_TEXT, ID_UPD_GO, ID_UPD_NOTES, ID_UPD_SKIP];
 const EDITOR: [i32; 9] = [ID_L_NAME, ID_L_SCOPE, ID_L_SETTLE, ID_E_NAME, ID_E_SCOPE, ID_E_SETTLE, ID_E_CLIENT, ID_E_APPLY, ID_E_DELETE];
 
 // Tray menu ids.
@@ -63,6 +76,7 @@ const M_PAUSE_HOUR: usize = 3;
 const M_PAUSE: usize = 4;
 const M_RESUME: usize = 5;
 const M_EXIT: usize = 6;
+const M_UPDATE: usize = 7;
 
 const ACCENT: COLORREF = COLORREF(0x003A83E8); // BGR of #E8833A, the "active pad" orange.
 
@@ -143,6 +157,26 @@ struct View {
     actions: Vec<(String, Action)>,
 }
 
+/// Results sent back from the release worker thread.
+enum ReleaseMsg {
+    Checked(bool, Result<Option<Release>, String>),
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// Online update state: what was found and what is running.
+struct Updates {
+    tx: Sender<ReleaseMsg>,
+    rx: Receiver<ReleaseMsg>,
+    found: Option<Release>,
+    /// `Some(manual)` while a check runs.
+    checking: Option<bool>,
+    downloading: bool,
+    /// When the downloaded copy was started; it stops this process once it takes over.
+    installing: Option<Instant>,
+    next_check: Instant,
+    announced: Option<crate::update::Version>,
+}
+
 #[derive(Default, Clone)]
 struct Fonts {
     normal: HFONT,
@@ -170,6 +204,7 @@ struct App {
     tip: String,
     icon_small: HICON,
     load_error: Option<String>,
+    updates: Updates,
 }
 
 /// What the monitor diagram draws; kept apart from `App` so WM_PAINT never needs the app borrow.
@@ -390,6 +425,7 @@ impl App {
             log(&format!("Change {}|{}", matched.unwrap_or(-1), self.disp.topology()));
         }
         self.drive();
+        self.schedule_check();
         self.refresh();
     }
 
@@ -847,7 +883,7 @@ impl App {
         let view = self.view();
         let h = self.hwnd;
         let busy = self.busy.as_ref().is_some_and(|j| j.manual());
-        let key = format!("{}|{}|{:?}|{:?}", view.title, view.detail, view.name.is_some(), view.actions);
+        let key = format!("{}|{}|{:?}|{:?}|{}", view.title, view.detail, view.name.is_some(), view.actions, self.update_key());
         if key != self.view_key {
             let name_changed = self.view_key.split('|').nth(0) != Some(view.title.as_str());
             self.view_key = key;
@@ -861,6 +897,7 @@ impl App {
                 }
             }
             self.actions = view.actions.iter().map(|a| a.1.clone()).collect();
+            self.refresh_updates();
             for i in 0..3 {
                 let b = item(h, ID_ACT + i);
                 match view.actions.get(i as usize) {
@@ -971,10 +1008,25 @@ impl App {
         } else {
             y += 8;
         }
+        if self.offered().is_some() {
+            place(ID_UPD_TEXT, m, y, inner, 20);
+            y += 24;
+            let mut x = m;
+            for id in [ID_UPD_GO, ID_UPD_NOTES, ID_UPD_SKIP] {
+                let w = (self.text_width(&get_text(item(h, id))) * 96 / self.dpi as i32 + 28).max(96);
+                place(id, x, y, w, 30);
+                x += w + 8;
+            }
+            y += 46;
+        }
         place(ID_STARTUP, m, y, 170, 26);
         place(ID_FOLDER, m + 176, y, 120, 28);
         place(ID_LOG, m + 302, y, 90, 28);
         place(ID_PREINSTALL, m + 398, y, 122, 28);
+        y += 36;
+        place(ID_AUTO_CHECK, m, y, 290, 26);
+        place(ID_CHECK_NOW, m + 302, y, 120, 28);
+        place(ID_VERSION, m + 428, y + 5, inner - 428, 20);
         y += 44;
         let total = y;
         unsafe {
@@ -1118,6 +1170,166 @@ impl App {
         self.tick();
     }
 
+    /// Starts the daily release check when it is due.
+    fn schedule_check(&mut self) {
+        let u = &mut self.updates;
+        if let Some(t) = u.installing {
+            if t.elapsed() > Duration::from_secs(30) {
+                // The downloaded copy did not take over; let the user try again.
+                log("The downloaded update did not take over");
+                u.installing = None;
+            }
+        }
+        if self.settings.check_for_updates && u.checking.is_none() && !u.downloading && u.installing.is_none() && Instant::now() >= u.next_check {
+            self.check_release(false);
+        }
+    }
+
+    fn check_release(&mut self, manual: bool) {
+        let u = &mut self.updates;
+        if u.checking.is_some() || u.downloading {
+            return;
+        }
+        u.checking = Some(manual);
+        let tx = u.tx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            release::cleanup();
+            let result = release::check();
+            let _ = tx.send(ReleaseMsg::Checked(manual, result));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_RELEASE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn download_release(&mut self) {
+        let u = &mut self.updates;
+        let Some(r) = u.found.clone() else { return };
+        if u.downloading || u.installing.is_some() || u.checking.is_some() {
+            return;
+        }
+        log(&format!("Downloading version {}", crate::update::show(r.version)));
+        u.downloading = true;
+        let tx = u.tx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = release::download(&r);
+            let _ = tx.send(ReleaseMsg::Downloaded(result));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_RELEASE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// The release the window and tray offer, unless the user skipped it.
+    fn offered(&self) -> Option<&Release> {
+        let skipped = crate::update::parse(&self.settings.skipped_update);
+        self.updates.found.as_ref().filter(|r| r.version != skipped)
+    }
+
+    /// Handles a worker result. Returns a message, and whether to offer the release page with it.
+    fn release_done(&mut self, msg: ReleaseMsg) -> Option<(String, bool)> {
+        let now = Instant::now();
+        let current = crate::update::show(crate::update::current());
+        match msg {
+            ReleaseMsg::Checked(manual, Ok(Some(r))) => {
+                self.updates.checking = None;
+                self.updates.next_check = now + Duration::from_secs(24 * 3600);
+                let v = crate::update::show(r.version);
+                if manual && self.settings.skipped_update == v {
+                    self.settings.skipped_update.clear();
+                    profiles::save_settings(&self.settings);
+                }
+                if self.updates.found.as_ref().map(|f| f.version) != Some(r.version) {
+                    log(&format!("Version {v} is available"));
+                }
+                self.updates.found = Some(r);
+                let offered = self.offered().map(|r| r.version);
+                if !manual && offered.is_some() && self.updates.announced != offered {
+                    self.updates.announced = offered;
+                    self.balloon(
+                        &trf!("IconHarbor {} is available", "IconHarbor {} 已发布", v),
+                        tr("Click here to open IconHarbor and update. Your saved setups are kept.", "点这里打开 IconHarbor 进行更新，保存的布局都会保留。"),
+                    );
+                }
+                None
+            }
+            ReleaseMsg::Checked(manual, Ok(None)) => {
+                self.updates.checking = None;
+                self.updates.found = None;
+                self.updates.next_check = now + Duration::from_secs(24 * 3600);
+                manual.then(|| (trf!("IconHarbor is up to date (version {}).", "IconHarbor 已经是最新版本（{}）。", current), false))
+            }
+            ReleaseMsg::Checked(manual, Err(e)) => {
+                self.updates.checking = None;
+                self.updates.next_check = now + Duration::from_secs(3600);
+                log(&format!("Update check failed: {e}"));
+                manual.then(|| (trf!("Could not check for updates.\n\n{}", "无法检查更新。\n\n{}", e), true))
+            }
+            ReleaseMsg::Downloaded(Ok(path)) => {
+                self.updates.downloading = false;
+                log(&format!("Starting the downloaded update {}", path.display()));
+                match std::process::Command::new(&path).current_dir(path.parent().unwrap_or(&path)).spawn() {
+                    Ok(_) => {
+                        // The new copy stops this one and replaces its file (see `update::take_over`).
+                        self.updates.installing = Some(now);
+                        None
+                    }
+                    Err(e) => Some((trf!("Could not start the update.\n\n{}", "无法启动更新。\n\n{}", e), true)),
+                }
+            }
+            ReleaseMsg::Downloaded(Err(e)) => {
+                self.updates.downloading = false;
+                log(&format!("Update download failed: {e}"));
+                Some((trf!("Could not download the update.\n\n{}", "无法下载更新。\n\n{}", e), true))
+            }
+        }
+    }
+
+    /// State of the update row and the check button, for change detection.
+    fn update_key(&self) -> String {
+        let u = &self.updates;
+        format!(
+            "{:?}|{:?}|{}|{}",
+            self.offered().map(|r| r.version),
+            u.checking,
+            u.downloading,
+            u.installing.is_some()
+        )
+    }
+
+    fn refresh_updates(&self) {
+        let h = self.hwnd;
+        let u = &self.updates;
+        let offered = self.offered();
+        for id in UPDATE_ROW {
+            show(item(h, id), offered.is_some());
+        }
+        if let Some(r) = offered {
+            let v = crate::update::show(r.version);
+            let text = if u.installing.is_some() {
+                trf!("Installing IconHarbor {}…", "正在安装 IconHarbor {}…", v)
+            } else if u.downloading {
+                trf!("Downloading IconHarbor {}…", "正在下载 IconHarbor {}…", v)
+            } else {
+                trf!(
+                    "IconHarbor {} is available. You have {}.",
+                    "IconHarbor {} 已发布，当前是 {}。",
+                    v,
+                    crate::update::show(crate::update::current())
+                )
+            };
+            set_text(item(h, ID_UPD_TEXT), &text);
+            let idle = !u.downloading && u.installing.is_none();
+            enable(item(h, ID_UPD_GO), idle && u.checking.is_none());
+            enable(item(h, ID_UPD_SKIP), idle);
+        }
+        let check = item(h, ID_CHECK_NOW);
+        set_text(check, if u.checking.is_some() { tr("Checking…", "正在检查…") } else { tr("Check now", "立即检查") });
+        enable(check, u.checking.is_none() && !u.downloading && u.installing.is_none());
+    }
+
     fn tray(&mut self, msg: NOTIFY_ICON_MESSAGE) {
         unsafe {
             let mut nid = NOTIFYICONDATAW {
@@ -1235,6 +1447,11 @@ impl App {
             let open = Wide::new(tr("Open IconHarbor", "打开 IconHarbor"));
             let _ = AppendMenuW(menu, MF_STRING, M_OPEN, open.pcwstr());
             let _ = SetMenuDefaultItem(menu, M_OPEN as u32, 0);
+            if let Some(r) = self.offered() {
+                let t = Wide::new(&trf!("Update to version {}", "更新到 {} 版", crate::update::show(r.version)));
+                let busy = self.updates.downloading || self.updates.installing.is_some() || self.updates.checking.is_some();
+                let _ = AppendMenuW(menu, if busy { MF_STRING | MF_GRAYED } else { MF_STRING }, M_UPDATE, t.pcwstr());
+            }
             let mut keep = vec![];
             if let Some(r) = self.matched() {
                 if !self.paused() && (r.snapshot_path().exists() || r.grid_fallback) {
@@ -1453,6 +1670,19 @@ fn create_controls(hwnd: HWND, inst: HINSTANCE) {
     mk(w!("BUTTON"), tr("Data folder", "数据文件夹"), tab, 0, ID_FOLDER);
     mk(w!("BUTTON"), tr("Log", "日志"), tab, 0, ID_LOG);
     mk(w!("BUTTON"), tr("Pre-install layout", "恢复安装前布局"), tab, 0, ID_PREINSTALL);
+    mk(w!("STATIC"), "", 0x80, 0, ID_UPD_TEXT);
+    mk(w!("BUTTON"), tr("Update now", "立即更新"), tab, 0, ID_UPD_GO);
+    mk(w!("BUTTON"), tr("What's new", "更新内容"), tab, 0, ID_UPD_NOTES);
+    mk(w!("BUTTON"), tr("Skip this version", "跳过这个版本"), tab, 0, ID_UPD_SKIP);
+    mk(w!("BUTTON"), tr("Check for updates automatically", "自动检查更新"), tab | 3, 0, ID_AUTO_CHECK);
+    mk(w!("BUTTON"), tr("Check now", "立即检查"), tab, 0, ID_CHECK_NOW);
+    mk(
+        w!("STATIC"),
+        &trf!("Version {}", "版本 {}", env!("CARGO_PKG_VERSION")),
+        0x80 | 2,
+        0,
+        ID_VERSION,
+    );
 
     let list = item(hwnd, ID_LIST);
     send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, 0x20 | 0x10000);
@@ -1658,6 +1888,42 @@ fn command(hwnd: HWND, id: i32, code: u32) {
             }
             set_checked(item(hwnd, ID_STARTUP), matches!(crate::startup::state(), crate::startup::State::On));
         }
+        ID_UPD_GO if code == 0 => {
+            with_app(|a| {
+                a.download_release();
+                a.refresh();
+            });
+        }
+        ID_UPD_NOTES if code == 0 => {
+            let page = with_app(|a| a.updates.found.as_ref().map(|r| r.page.clone())).flatten();
+            shell_open(&page.unwrap_or_else(|| release::RELEASES.into()));
+        }
+        ID_UPD_SKIP if code == 0 => {
+            with_app(|a| {
+                if let Some(r) = &a.updates.found {
+                    a.settings.skipped_update = crate::update::show(r.version);
+                    log(&format!("Skipped version {}", a.settings.skipped_update));
+                    profiles::save_settings(&a.settings);
+                }
+                a.refresh();
+            });
+        }
+        ID_AUTO_CHECK if code == 0 => {
+            let on = checked(item(hwnd, ID_AUTO_CHECK));
+            with_app(|a| {
+                a.settings.check_for_updates = on;
+                profiles::save_settings(&a.settings);
+                if on {
+                    a.updates.next_check = Instant::now();
+                }
+            });
+        }
+        ID_CHECK_NOW if code == 0 => {
+            with_app(|a| {
+                a.check_release(true);
+                a.refresh();
+            });
+        }
         ID_FOLDER if code == 0 => shell_open(crate::util::root().to_string_lossy().as_ref()),
         ID_LOG if code == 0 => shell_open(&crate::util::data("IconHarbor.log").to_string_lossy()),
         ID_PREINSTALL if code == 0 => {
@@ -1710,6 +1976,13 @@ fn menu_command(hwnd: HWND, cmd: usize) {
                 a.tick();
             });
         }
+        M_UPDATE => {
+            open_window(hwnd);
+            with_app(|a| {
+                a.download_release();
+                a.refresh();
+            });
+        }
         M_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -1758,6 +2031,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             open_window(hwnd);
             LRESULT(0)
         }
+        WM_RELEASE => {
+            loop {
+                let next = with_app(|a| a.updates.rx.try_recv().ok()).flatten();
+                let Some(m) = next else { break };
+                let reply = with_app(|a| {
+                    let reply = a.release_done(m);
+                    a.refresh();
+                    reply
+                })
+                .flatten();
+                if let Some((text, offer_page)) = reply {
+                    if !offer_page {
+                        message(hwnd, &text);
+                    } else {
+                        let ask = format!("{text}\n\n{}", tr("Open the release page to download it yourself?", "要打开发布页面手动下载吗？"));
+                        if confirm(hwnd, &ask) {
+                            let page = with_app(|a| a.updates.found.as_ref().map(|r| r.page.clone())).flatten();
+                            shell_open(&page.unwrap_or_else(|| release::RELEASES.into()));
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_EXIT_FOR_UPDATE => {
             log("Exiting for an update");
             let _ = DestroyWindow(hwnd);
@@ -1780,7 +2077,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dc = HDC(wp.0 as *mut c_void);
             SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
             let id = GetDlgCtrlID(HWND(lp.0 as *mut c_void));
-            SetTextColor(dc, COLORREF(GetSysColor(if id == ID_EMPTY || id == ID_HINT { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT })));
+            let grey = id == ID_EMPTY || id == ID_HINT || id == ID_VERSION;
+            SetTextColor(dc, COLORREF(GetSysColor(if grey { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT })));
             LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
         }
         WM_PAINT => {
@@ -1849,6 +2147,8 @@ pub fn run() {
             }
             return;
         }
+        // Only the tray instance may remove the download; a second launch could race the installer.
+        release::cleanup();
         crate::shell::init_com();
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES };
         let _ = InitCommonControlsEx(&icc);
@@ -1900,6 +2200,20 @@ pub fn run() {
             tip: "IconHarbor".into(),
             icon_small: small,
             load_error: None,
+            updates: {
+                let (tx, rx) = channel();
+                Updates {
+                    tx,
+                    rx,
+                    found: None,
+                    checking: None,
+                    downloading: false,
+                    installing: None,
+                    // Let the screens settle and icons be restored before going online.
+                    next_check: Instant::now() + Duration::from_secs(20),
+                    announced: None,
+                }
+            },
         };
         app.reload_rules();
         app.tray(NIM_ADD);
@@ -1910,6 +2224,8 @@ pub fn run() {
             a.fill_list();
         });
         set_checked(item(hwnd, ID_STARTUP), matches!(crate::startup::state(), crate::startup::State::On));
+        let auto = with_app(|a| a.settings.check_for_updates).unwrap_or(true);
+        set_checked(item(hwnd, ID_AUTO_CHECK), auto);
         SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
         log(&format!("Started {}", env!("CARGO_PKG_VERSION")));
         if let Some((title, text)) = crate::update::notice() {
