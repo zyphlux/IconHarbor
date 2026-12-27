@@ -25,9 +25,11 @@ use crate::profiles::{self, Rule, Scope, Settings};
 use crate::trf;
 use crate::util::{log, wide, Wide};
 
-const CLASS: PCWSTR = w!("IconHarborMain");
+pub const CLASS: PCWSTR = w!("IconHarborMain");
 const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_SHOW_MAIN: u32 = WM_APP + 3;
+/// Sent by a newer copy that is about to replace this one.
+pub const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 4;
 const TIMER_TICK: usize = 1;
 
 // Control ids.
@@ -1756,6 +1758,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             open_window(hwnd);
             LRESULT(0)
         }
+        WM_EXIT_FOR_UPDATE => {
+            log("Exiting for an update");
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
             let code = ((wp.0 >> 16) & 0xffff) as u32;
@@ -1826,6 +1833,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 pub fn run() {
+    match crate::update::take_over() {
+        crate::update::Outcome::Updated => return,
+        crate::update::Outcome::Failed(text) => message(HWND::default(), &text),
+        crate::update::Outcome::None => {}
+    }
+    crate::update::cleanup();
     unsafe {
         let lock = if std::env::var_os("ICONHARBOR_HOME").is_some() { "Local\\IconHarborTest" } else { "Local\\IconHarbor" };
         let lock = Wide::new(lock);
@@ -1898,7 +1911,10 @@ pub fn run() {
         });
         set_checked(item(hwnd, ID_STARTUP), matches!(crate::startup::state(), crate::startup::State::On));
         SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
-        log("Started");
+        log(&format!("Started {}", env!("CARGO_PKG_VERSION")));
+        if let Some((title, text)) = crate::update::notice() {
+            with_app(|a| a.balloon(&title, &text));
+        }
         if first {
             open_window(hwnd);
         }

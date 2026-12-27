@@ -6,10 +6,16 @@ IconHarbor saves Windows desktop icon positions for each display setup. Give you
 
 ## Getting started
 
-1. Install Rust (MSVC toolchain) and the Windows SDK, then run `.uild.ps1` in PowerShell. It runs the tests, builds a release binary and copies `IconHarbor.exe` (about 600 KB) next to the script.
+1. Download `IconHarbor.exe` from [Releases](https://github.com/zyphlux/IconHarbor/releases), or build it: install Rust (MSVC toolchain) and the Windows SDK, then run `.\build.ps1` in PowerShell. The script runs the tests, builds a release binary and copies `IconHarbor.exe` (about 600 KB) next to itself.
 2. Put `IconHarbor.exe` in a permanent folder and launch it. One instance runs per session; launching it again opens the window.
 3. On first run the window explains what to do: arrange your icons, name the setup and choose **Save this setup**. If **Auto arrange icons** is on, the window offers to turn it off.
 4. Repeat on each display setup you want to remember. Enable **Start at sign-in** in the window if desired.
+
+## Updating
+
+Run the new `IconHarbor.exe` from wherever you downloaded it. If it is newer than the installed copy (the one running, or else the one **Start at sign-in** points to), it closes that copy, replaces its file in the same folder, starts it again and shows a notification. The old file is deleted, **Start at sign-in** keeps working and saved setups are unchanged. This also updates the 1.x C# version. You can then delete the downloaded file.
+
+Running the same or an older version only opens the window of the copy that is already running. If the file cannot be replaced, for example in a folder that needs administrator rights, a message explains why and the downloaded copy runs from its own folder instead.
 
 The interface follows the Windows display language: Simplified Chinese on Chinese Windows, English elsewhere.
 
