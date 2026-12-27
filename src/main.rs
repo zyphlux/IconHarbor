@@ -8,6 +8,7 @@ mod i18n;
 mod profiles;
 mod shell;
 mod startup;
+mod update;
 mod util;
 
 fn main() {
