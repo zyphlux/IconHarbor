@@ -1,6 +1,6 @@
 [package]
 name = "iconharbor"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Remembers Windows desktop icon positions for each display setup"
 
@@ -11,12 +11,16 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Pinned: the window-attributes hook is behind Slint's unstable winit feature.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }
+raw-window-handle = "0.6"
 
 [dependencies.windows]
 version = "0.62"
 features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
   "Win32_Networking_WinHttp",
   "Win32_Security_Cryptography",
   "Win32_System_Com",
@@ -42,6 +46,7 @@ features = [
 
 [build-dependencies]
 embed-resource = "3"
+slint-build = "=1.19.1"
 
 [profile.release]
 opt-level = "s"

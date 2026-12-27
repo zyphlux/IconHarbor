@@ -1,32 +1,39 @@
 //! Tray icon, the main window and the restore/auto-save state machine.
+//!
+//! A hidden top-level Win32 window owns the tray icon, the timer, display-change broadcasts,
+//! child-process results, second-launch and update messages. The visible window is Slint
+//! (`ui/main.slint`), which also runs the message loop.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, LoadIconMetric, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LIM_LARGE,
-    LIM_SMALL,
-};
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Controls::{LoadIconMetric, LIM_SMALL};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::child::{Job, Runner, WM_CHILD_DONE};
 use crate::display::{self, Display};
 use crate::engine::{Fail, Outcome};
-use crate::i18n::{q, tr};
+use crate::i18n::{is_zh, q, tr};
 use crate::profiles::{self, Rule, Scope, Settings};
 use crate::release::{self, Release};
 use crate::trf;
-use crate::util::{log, wide, Wide};
+use crate::util::{log, Wide};
+
+mod ui {
+    slint::include_modules!();
+}
+use ui::{ActionItem, MainWindow, MenuEntry, MonitorTile, SetupRow, Theme, T};
 
 pub const CLASS: PCWSTR = w!("IconHarborMain");
 const WM_TRAY: u32 = WM_APP + 1;
@@ -37,38 +44,6 @@ pub const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 4;
 const WM_RELEASE: u32 = WM_APP + 5;
 const TIMER_TICK: usize = 1;
 
-// Control ids.
-const ID_TITLE: i32 = 100;
-const ID_DETAIL: i32 = 101;
-const ID_NAME: i32 = 102;
-const ID_ACT: i32 = 110; // 110..113
-const ID_LIST_HEAD: i32 = 120;
-const ID_LIST: i32 = 121;
-const ID_L_NAME: i32 = 130;
-const ID_L_SCOPE: i32 = 131;
-const ID_L_SETTLE: i32 = 132;
-const ID_E_NAME: i32 = 133;
-const ID_E_SCOPE: i32 = 134;
-const ID_E_SETTLE: i32 = 135;
-const ID_E_CLIENT: i32 = 136;
-const ID_E_APPLY: i32 = 137;
-const ID_E_DELETE: i32 = 138;
-const ID_STARTUP: i32 = 150;
-const ID_FOLDER: i32 = 151;
-const ID_LOG: i32 = 152;
-const ID_PREINSTALL: i32 = 153;
-const ID_EMPTY: i32 = 154;
-const ID_HINT: i32 = 155;
-const ID_UPD_TEXT: i32 = 160;
-const ID_UPD_GO: i32 = 161;
-const ID_UPD_NOTES: i32 = 162;
-const ID_UPD_SKIP: i32 = 163;
-const ID_AUTO_CHECK: i32 = 164;
-const ID_CHECK_NOW: i32 = 165;
-const ID_VERSION: i32 = 166;
-const UPDATE_ROW: [i32; 4] = [ID_UPD_TEXT, ID_UPD_GO, ID_UPD_NOTES, ID_UPD_SKIP];
-const EDITOR: [i32; 9] = [ID_L_NAME, ID_L_SCOPE, ID_L_SETTLE, ID_E_NAME, ID_E_SCOPE, ID_E_SETTLE, ID_E_CLIENT, ID_E_APPLY, ID_E_DELETE];
-
 // Tray menu ids.
 const M_OPEN: usize = 1;
 const M_RESTORE: usize = 2;
@@ -78,7 +53,28 @@ const M_RESUME: usize = 5;
 const M_EXIT: usize = 6;
 const M_UPDATE: usize = 7;
 
-const ACCENT: COLORREF = COLORREF(0x003A83E8); // BGR of #E8833A, the "active pad" orange.
+// Window "···" menu ids.
+const W_FOLDER: i32 = 1;
+const W_LOG: i32 = 2;
+const W_PREINSTALL: i32 = 3;
+const W_PAUSE_HOUR: i32 = 4;
+const W_PAUSE: i32 = 5;
+const W_RESUME: i32 = 6;
+const W_ABOUT: i32 = 7;
+const W_EXIT: i32 = 8;
+const W_CHECK: i32 = 9;
+const W_AUTO_CHECK: i32 = 10;
+
+// Tones shared with the Slint file.
+const NEUTRAL: i32 = 0;
+const SUCCESS: i32 = 1;
+const WARNING: i32 = 2;
+const DANGER: i32 = 3;
+const INFO: i32 = 4;
+
+// Action button kinds.
+const PRIMARY: i32 = 0;
+const SECONDARY: i32 = 1;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
@@ -150,11 +146,33 @@ impl Visit {
     }
 }
 
+/// What the status card shows.
 struct View {
     title: String,
     detail: String,
-    name: Option<String>,
-    actions: Vec<(String, Action)>,
+    pill: Option<(String, i32)>,
+    /// Tone of the monitor tiles: neutral, warning or danger.
+    stage: i32,
+    /// (field label, suggested name) when the card asks for a name.
+    name: Option<(String, String)>,
+    actions: Vec<(String, Action, i32)>,
+    similar: Option<i32>,
+}
+
+impl View {
+    fn simple(title: String, detail: String, pill: Option<(String, i32)>) -> Self {
+        View { title, detail, pill, stage: NEUTRAL, name: None, actions: Vec::new(), similar: None }
+    }
+}
+
+/// What the in-window dialog does when confirmed.
+enum Pending {
+    Job(Job),
+    Delete(i32),
+    Startup,
+    /// Open a release page in the browser.
+    OpenPage(String),
+    Nothing,
 }
 
 /// Results sent back from the release worker thread.
@@ -175,18 +193,19 @@ struct Updates {
     installing: Option<Instant>,
     next_check: Instant,
     announced: Option<crate::update::Version>,
+    key: String,
 }
 
-#[derive(Default, Clone)]
-struct Fonts {
-    normal: HFONT,
-    title: HFONT,
+enum Plan {
+    None,
+    Start(Job),
+    Confirm { title: String, text: String, ok: String, job: Job },
+    Message(String),
 }
 
 struct App {
     hwnd: HWND,
-    dpi: u32,
-    fonts: Fonts,
+    ui: MainWindow,
     runner: Runner,
     busy: Option<Job>,
     rules: Vec<Rule>,
@@ -198,25 +217,21 @@ struct App {
     taskbar_created: u32,
     actions: Vec<Action>,
     view_key: String,
-    list_ids: Vec<i32>,
+    rows_key: String,
+    rows: Rc<VecModel<SetupRow>>,
+    menu_key: String,
     selected: Option<i32>,
     scope_choices: Vec<Scope>,
+    pending: Option<Pending>,
     tip: String,
     icon_small: HICON,
     load_error: Option<String>,
+    placed: bool,
     updates: Updates,
-}
-
-/// What the monitor diagram draws; kept apart from `App` so WM_PAINT never needs the app borrow.
-#[derive(Default, Clone)]
-struct Diagram {
-    monitors: Vec<display::Monitor>,
-    accent: bool,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static DIAGRAM: RefCell<Diagram> = RefCell::new(Diagram::default());
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -226,60 +241,11 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     })
 }
 
-fn item(hwnd: HWND, id: i32) -> HWND {
-    unsafe { GetDlgItem(Some(hwnd), id).unwrap_or_default() }
-}
-
-fn set_text(h: HWND, s: &str) {
-    unsafe {
-        let w = Wide::new(s);
-        let _ = SetWindowTextW(h, w.pcwstr());
-    }
-}
-
-fn get_text(h: HWND) -> String {
-    unsafe {
-        let mut buf = vec![0u16; 512];
-        let n = GetWindowTextW(h, &mut buf);
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-}
-
-fn show(h: HWND, visible: bool) {
-    unsafe {
-        let _ = ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
-    }
-}
-
-fn enable(h: HWND, on: bool) {
-    unsafe {
-        let _ = EnableWindow(h, on);
-    }
-}
-
-fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
-    unsafe { SendMessageW(h, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
-}
-
-fn checked(h: HWND) -> bool {
-    send(h, BM_GETCHECK, 0, 0) == 1
-}
-
-fn set_checked(h: HWND, on: bool) {
-    send(h, BM_SETCHECK, on as usize, 0);
-}
-
-fn message(hwnd: HWND, text: &str) {
+/// A plain system message box. Only used before the window exists.
+pub fn message(hwnd: HWND, text: &str) {
     unsafe {
         let t = Wide::new(text);
         MessageBoxW(Some(hwnd), t.pcwstr(), w!("IconHarbor"), MB_OK | MB_ICONINFORMATION);
-    }
-}
-
-fn confirm(hwnd: HWND, text: &str) -> bool {
-    unsafe {
-        let t = Wide::new(text);
-        MessageBoxW(Some(hwnd), t.pcwstr(), w!("IconHarbor"), MB_YESNO | MB_ICONQUESTION) == IDYES
     }
 }
 
@@ -339,12 +305,113 @@ fn scope_label(s: Scope) -> &'static str {
     }
 }
 
-/// Compact label for the list column.
+/// Compact label for the list row.
 fn scope_short(s: Scope) -> &'static str {
     match s {
-        Scope::Exact => tr("Exact", "精确匹配"),
+        Scope::Exact => tr("Exact match", "精确匹配"),
         Scope::Monitors => tr("Same monitors", "同样的显示器"),
-        Scope::Count => tr("Screen count", "同样的屏幕数"),
+        Scope::Count => tr("Same screen count", "同样的屏幕数"),
+    }
+}
+
+fn ss(s: &str) -> SharedString {
+    SharedString::from(s)
+}
+
+fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(v))
+}
+
+/// Monitor tiles normalised to the bounding box, plus its aspect ratio and a spoken summary.
+fn tiles(d: &Display) -> (Vec<MonitorTile>, f32, String) {
+    if d.monitors.is_empty() {
+        return (Vec::new(), 1.6, String::new());
+    }
+    let minx = d.monitors.iter().map(|m| m.bounds.x).min().unwrap();
+    let miny = d.monitors.iter().map(|m| m.bounds.y).min().unwrap();
+    let maxx = d.monitors.iter().map(|m| m.bounds.x + m.bounds.w).max().unwrap();
+    let maxy = d.monitors.iter().map(|m| m.bounds.y + m.bounds.h).max().unwrap();
+    let (bw, bh) = ((maxx - minx).max(1) as f32, (maxy - miny).max(1) as f32);
+    let mut spoken = Vec::new();
+    let list = d
+        .monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let (b, wk) = (&m.bounds, &m.work);
+            let taskbar = if wk.h < b.h {
+                if wk.y > b.y { 2 } else { 1 }
+            } else if wk.w < b.w {
+                if wk.x > b.x { 3 } else { 4 }
+            } else {
+                0
+            };
+            let scale = if m.dpi != 96 { format!("{}%", m.dpi * 100 / 96) } else { String::new() };
+            let res = format!("{}×{}", b.w, b.h);
+            let mut say = trf!("Screen {}: {}", "第 {} 块屏幕：{}", i + 1, res);
+            if !scale.is_empty() {
+                say.push_str(&format!(", {scale}"));
+            }
+            if m.primary {
+                say.push_str(&format!(", {}", tr("main display", "主显示器")));
+            }
+            spoken.push(say);
+            MonitorTile {
+                x: (b.x - minx) as f32 / bw,
+                y: (b.y - miny) as f32 / bh,
+                w: b.w as f32 / bw,
+                h: b.h as f32 / bh,
+                index: i as i32 + 1,
+                res: ss(&res),
+                scale: ss(&scale),
+                primary: m.primary,
+                taskbar,
+            }
+        })
+        .collect();
+    (list, bw / bh, spoken.join("; "))
+}
+
+/// Windows accent colours from the registry: (for light theme, for dark theme).
+fn accent_colors() -> (slint::Color, slint::Color) {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let mut buf = [0u8; 32];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut len),
+        )
+        .is_ok()
+    };
+    if !ok || len < 32 {
+        return (slint::Color::from_rgb_u8(0x00, 0x5f, 0xb8), slint::Color::from_rgb_u8(0x60, 0xcd, 0xff));
+    }
+    // Entries: Light3, Light2, Light1, Base, Dark1, Dark2, Dark3, (unused). Windows 11 uses
+    // Dark1 for accent buttons in light theme and Light2 in dark theme.
+    let at = |i: usize| slint::Color::from_rgb_u8(buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2]);
+    (at(4), at(1))
+}
+
+/// Let the tray menu follow the Windows dark mode (uxtheme ordinals 135/136, best effort).
+fn allow_dark_menus() {
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        if let Some(f) = GetProcAddress(lib, PCSTR(135 as *const u8)) {
+            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            set(1); // AllowDark
+        }
+        if let Some(f) = GetProcAddress(lib, PCSTR(136 as *const u8)) {
+            let flush: unsafe extern "system" fn() = std::mem::transmute(f);
+            flush();
+        }
     }
 }
 
@@ -358,7 +425,7 @@ impl App {
     }
 
     fn visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        self.ui.window().is_visible()
     }
 
     fn paused(&self) -> bool {
@@ -411,14 +478,7 @@ impl App {
         }
         self.disp = Display::read();
         let matched = profiles::find_match(&self.rules, &self.disp).map(|r| r.id);
-        let key = format!(
-            "{}|{:?}|{}|{}|{:?}",
-            self.disp.key(),
-            matched,
-            self.disp.active,
-            self.disp.client,
-            self.disp.monitors.iter().map(|m| m.dpi).collect::<Vec<_>>()
-        );
+        let key = self.visit_key(matched);
         if key != self.key {
             self.key = key;
             self.visit = Visit::new(matched);
@@ -427,6 +487,17 @@ impl App {
         self.drive();
         self.schedule_check();
         self.refresh();
+    }
+
+    fn visit_key(&self, matched: Option<i32>) -> String {
+        format!(
+            "{}|{:?}|{}|{}|{:?}",
+            self.disp.key(),
+            matched,
+            self.disp.active,
+            self.disp.client,
+            self.disp.monitors.iter().map(|m| m.dpi).collect::<Vec<_>>()
+        )
     }
 
     fn drive(&mut self) {
@@ -495,7 +566,7 @@ impl App {
         self.visit.probed.map_or(true, |t| now.duration_since(t) > Duration::from_secs(5))
     }
 
-    /// A child finished. Returns text to show in a message box, if any.
+    /// A child finished. Returns text to show the user, if any.
     fn finished(&mut self, job: Job, o: Outcome) -> Option<String> {
         self.busy = None;
         let manual = job.manual();
@@ -546,7 +617,6 @@ impl App {
                             if self.visit.issue == Some(Issue::ManyMoved) {
                                 self.visit.issue = None;
                             }
-                            self.fill_list();
                         }
                         "changed" => {
                             self.visit.stable = match self.visit.stable {
@@ -579,12 +649,12 @@ impl App {
                 if o.ok {
                     self.reload_rules();
                     let matched = profiles::find_match(&self.rules, &self.disp).map(|r| r.id);
-                    self.key.clear();
-                    self.tick_key_only(matched);
+                    // Re-key the visit so restore isn't attempted on positions just saved.
+                    self.key = self.visit_key(matched);
+                    self.visit = Visit::new(matched);
                     self.visit.watching = true;
                     self.visit.just_saved = true;
                     self.visit.next_sample = Instant::now() + Duration::from_secs(6);
-                    self.fill_list();
                 } else if o.fail != Some(Fail::Arrange) {
                     note = Some(fail_text(o.fail, &o.detail));
                 }
@@ -627,19 +697,6 @@ impl App {
         }
     }
 
-    /// Re-key the visit right after a save so restore isn't attempted on positions just saved.
-    fn tick_key_only(&mut self, matched: Option<i32>) {
-        self.key = format!(
-            "{}|{:?}|{}|{}|{:?}",
-            self.disp.key(),
-            matched,
-            self.disp.active,
-            self.disp.client,
-            self.disp.monitors.iter().map(|m| m.dpi).collect::<Vec<_>>()
-        );
-        self.visit = Visit::new(matched);
-    }
-
     fn warn_once(&mut self, text: &str) {
         if self.visit.warned {
             return;
@@ -673,41 +730,39 @@ impl App {
     fn view(&self) -> View {
         let v = &self.visit;
         let d = &self.disp;
-        let mut acts: Vec<(String, Action)> = Vec::new();
-        let none = |title: String, detail: String| View { title, detail, name: None, actions: Vec::new() };
+        let paused_text = tr("Icons are not restored or saved while paused.", "暂停期间不会恢复或保存图标。").to_string();
+        let resume = vec![(tr("Resume", "继续运行").to_string(), Action::Resume, PRIMARY)];
 
         if let Some(e) = &self.load_error {
-            return none(
+            let mut view = View::simple(
                 tr("profiles.json could not be read", "无法读取 profiles.json").into(),
                 trf!("{} Fix or remove the file, then restart IconHarbor.", "{} 请修复或移走这个文件后重新启动 IconHarbor。", e),
+                Some((tr("Problem", "出错了").into(), DANGER)),
             );
+            view.stage = DANGER;
+            return view;
         }
         match self.pause {
             Pause::Until(_, at) => {
-                return View {
-                    title: trf!("Paused until {}", "已暂停到 {}", clock(at)),
-                    detail: tr("Icons are not restored or saved while paused.", "暂停期间不会恢复或保存图标。").into(),
-                    name: None,
-                    actions: vec![(tr("Resume", "继续运行").into(), Action::Resume)],
-                }
+                let mut view = View::simple(trf!("Paused until {}", "已暂停到 {}", clock(at)), paused_text, Some((tr("Paused", "已暂停").into(), WARNING)));
+                view.actions = resume;
+                return view;
             }
             Pause::Forever => {
-                return View {
-                    title: tr("Paused", "已暂停").into(),
-                    detail: tr("Icons are not restored or saved while paused.", "暂停期间不会恢复或保存图标。").into(),
-                    name: None,
-                    actions: vec![(tr("Resume", "继续运行").into(), Action::Resume)],
-                }
+                let mut view = View::simple(tr("Paused", "已暂停").into(), paused_text, Some((tr("Paused", "已暂停").into(), WARNING)));
+                view.actions = resume;
+                return view;
             }
             Pause::Off => {}
         }
         if !d.active {
-            return none(tr("Session not active", "当前会话未激活").into(), tr("Icons will not be moved.", "图标不会被移动。").into());
+            return View::simple(tr("Session not active", "当前会话未激活").into(), tr("Icons will not be moved.", "图标不会被移动。").into(), None);
         }
         if !d.supported() {
-            return none(
+            return View::simple(
                 tr("This kind of session is not supported", "不支持这种会话").into(),
                 tr("IconHarbor works in local and Remote Desktop sessions. Icons will not be moved.", "IconHarbor 只在本地和远程桌面会话中工作，图标不会被移动。").into(),
+                None,
             );
         }
         if v.issue == Some(Issue::Arrange) {
@@ -718,85 +773,80 @@ impl App {
                     "开着它时 IconHarbor 无法摆放图标。可以在这里一键关闭，也可以手动：右键桌面 → 查看 → 取消勾选“自动排列图标”。",
                 )
                 .into(),
+                pill: Some((tr("Action needed", "需要处理").into(), DANGER)),
+                stage: DANGER,
                 name: None,
                 actions: vec![
-                    (tr("Turn off auto arrange", "关闭自动排列").into(), Action::ArrangeOff),
-                    (tr("Check again", "重新检查").into(), Action::Recheck),
+                    (tr("Turn off auto arrange", "关闭自动排列").into(), Action::ArrangeOff, PRIMARY),
+                    (tr("Check again", "重新检查").into(), Action::Recheck, SECONDARY),
                 ],
+                similar: None,
             };
         }
 
+        let restore = || (tr("Restore icons", "恢复图标位置").to_string(), Action::Restore, PRIMARY);
+        let update = |kind| (tr("Update with current positions…", "用当前位置更新…").to_string(), Action::Overwrite, kind);
+
         if let Some(r) = self.matched() {
-            let n = q(&r.label());
+            let title = r.label();
             let settle = Duration::from_secs(r.settle_seconds.clamp(2, 300) as u64);
             if v.held {
-                return View {
-                    title: trf!("Restore undone · {}", "已撤销恢复 · {}", n),
-                    detail: tr("Until the screens change, icons are not restored or saved automatically.", "在屏幕再次变化之前，不会自动恢复或保存图标。").into(),
-                    name: None,
-                    actions: vec![(trf!("Restore {}", "恢复{}", n), Action::Restore)],
-                };
+                let mut view = View::simple(
+                    title,
+                    tr("Until the screens change, icons are not restored or saved automatically.", "在屏幕再次变化之前，不会自动恢复或保存图标。").into(),
+                    Some((tr("Restore undone", "已撤销恢复").into(), WARNING)),
+                );
+                view.actions = vec![restore()];
+                return view;
             }
             match &v.issue {
                 Some(Issue::Grid) => {
-                    return View {
-                        title: trf!("The icon grid for {} changed", "{}的图标网格变了", n),
-                        detail: tr(
+                    let mut view = View::simple(
+                        title,
+                        tr(
                             "Resolution, scaling or icon size changed, so the saved positions can't be used as they are. Your desktop was not changed.",
                             "可能是分辨率、缩放或图标大小变了，保存的位置无法直接套用。桌面没有被改动。",
                         )
                         .into(),
-                        name: None,
-                        actions: vec![(trf!("Update {} with current positions…", "用当前位置更新{}…", n), Action::Overwrite)],
-                    }
+                        Some((tr("Icon grid changed", "图标网格变了").into(), WARNING)),
+                    );
+                    view.stage = WARNING;
+                    view.actions = vec![update(PRIMARY)];
+                    return view;
                 }
                 Some(Issue::ManyMoved) => {
-                    return View {
-                        title: tr("Many icons moved at once", "很多图标同时移动了").into(),
-                        detail: tr("IconHarbor did not save this change.", "IconHarbor 没有保存这次变化。").into(),
-                        name: None,
-                        actions: vec![
-                            (trf!("Restore {}", "恢复{}", n), Action::Restore),
-                            (tr("Keep current positions…", "保留当前位置…").into(), Action::Overwrite),
-                        ],
-                    }
+                    let mut view = View::simple(
+                        title,
+                        tr("Many icons moved at once, so IconHarbor did not save this change.", "很多图标同时移动了，IconHarbor 没有保存这次变化。").into(),
+                        Some((tr("Not saved", "未保存").into(), WARNING)),
+                    );
+                    view.actions = vec![restore(), (tr("Keep current positions…", "保留当前位置…").into(), Action::Overwrite, SECONDARY)];
+                    return view;
                 }
                 Some(Issue::Failed(why)) => {
-                    return View {
-                        title: trf!("Could not restore {}", "恢复{}失败", n),
-                        detail: why.clone(),
-                        name: None,
-                        actions: vec![
-                            (tr("Try again", "重试").into(), Action::Retry),
-                            (trf!("Update {} with current positions…", "用当前位置更新{}…", n), Action::Overwrite),
-                        ],
-                    }
+                    let mut view = View::simple(title, why.clone(), Some((tr("Restore failed", "恢复失败").into(), DANGER)));
+                    view.stage = DANGER;
+                    view.actions = vec![(tr("Try again", "重试").into(), Action::Retry, PRIMARY), update(SECONDARY)];
+                    return view;
                 }
                 _ => {}
             }
-            let has_snapshot = r.snapshot_path().exists();
-            if !has_snapshot && !r.first_capture && !r.grid_fallback {
-                return View {
-                    title: trf!("{} has no saved positions yet", "{}还没有保存图标位置", n),
-                    detail: tr("Arrange your icons, then save them for these screens.", "摆好图标后，为这套屏幕保存一次。").into(),
-                    name: None,
-                    actions: vec![(tr("Save current positions", "保存当前位置").into(), Action::Overwrite)],
-                };
+            if !r.snapshot_path().exists() && !r.first_capture && !r.grid_fallback {
+                let mut view = View::simple(
+                    title,
+                    tr("Arrange your icons, then save them for these screens.", "摆好图标后，为这套屏幕保存一次。").into(),
+                    Some((tr("No positions yet", "还没有位置").into(), NEUTRAL)),
+                );
+                view.actions = vec![(tr("Save current positions", "保存当前位置").into(), Action::Overwrite, PRIMARY)];
+                return view;
             }
             if !v.watching {
                 let waiting = v.since.elapsed() < settle && v.tries == 0;
-                return none(
-                    if waiting {
-                        tr("Waiting for the screens to settle…", "等待屏幕稳定…").into()
-                    } else {
-                        trf!("Restoring {}…", "正在恢复{}…", n)
-                    },
-                    trf!("Recognised as {}. Icons are not moved until the screens are stable.", "已识别为{}。屏幕稳定前不会移动图标。", n),
+                return View::simple(
+                    title,
+                    tr("Recognised. Icons are not moved until the screens are stable.", "已识别。屏幕稳定前不会移动图标。").into(),
+                    Some((if waiting { tr("Waiting", "等待中") } else { tr("Restoring…", "正在恢复…") }.into(), INFO)),
                 );
-            }
-            let mut lines = Vec::new();
-            if v.just_saved {
-                lines.push(tr("Protected. Small changes are saved automatically.", "已开启保护。日常的小调整会自动保存。").to_string());
             }
             let mut facts = Vec::new();
             if let Some(n) = profiles::load_snapshot(r).map(|s| s.items.len()) {
@@ -805,31 +855,41 @@ impl App {
             if let Some(t) = saved_time(r) {
                 facts.push(trf!("saved {}", "{}保存", ago(t)));
             }
+            let mut lines = Vec::new();
             if !facts.is_empty() {
                 lines.push(facts.join(" · "));
+            }
+            if v.just_saved {
+                lines.push(tr("Small changes are saved automatically.", "日常的小调整会自动保存。").to_string());
             }
             if v.restored > 0 {
                 lines.push(trf!("Just put {} icons back.", "刚把 {} 个图标放回了原位。", v.restored));
             }
-            acts.push((tr("Restore icons", "恢复图标位置").into(), Action::Restore));
-            acts.push((tr("Overwrite with current…", "用当前位置覆盖…").into(), Action::Overwrite));
+            let mut actions = vec![restore(), (tr("Replace saved positions…", "替换已保存的位置…").into(), Action::Overwrite, SECONDARY)];
             if v.undo {
-                acts.push((tr("Undo restore", "撤销恢复").into(), Action::UndoRestore));
+                actions.push((tr("Undo restore", "撤销恢复").into(), Action::UndoRestore, SECONDARY));
             }
-            return View { title: trf!("{} · auto-save on", "{} · 自动保存已开启", n), detail: lines.join("\n"), name: None, actions: acts };
+            let mut view = View::simple(title, lines.join("\n"), Some((tr("Auto-save on", "自动保存已开启").into(), SUCCESS)));
+            view.actions = actions;
+            return view;
         }
 
         // Not registered.
         if v.since.elapsed() < Duration::from_secs(3) {
-            return none(tr("Waiting for the screens to settle…", "等待屏幕稳定…").into(), tr("Icons are not moved.", "图标不会被移动。").into());
+            return View::simple(
+                tr("Checking these screens…", "正在识别这套屏幕…").into(),
+                tr("Icons are not moved.", "图标不会被移动。").into(),
+                Some((tr("Waiting", "等待中").into(), INFO)),
+            );
         }
         if self.ignored() {
-            return View {
-                title: tr("These screens are ignored", "已忽略这套屏幕").into(),
-                detail: trf!("{} · IconHarbor won't move icons here.", "{} · IconHarbor 不会在这里移动图标。", d.describe()),
-                name: None,
-                actions: vec![(tr("Stop ignoring", "取消忽略").into(), Action::Unignore)],
-            };
+            let mut view = View::simple(
+                tr("These screens are ignored", "已忽略这套屏幕").into(),
+                trf!("{} · IconHarbor won't move icons here.", "{} · IconHarbor 不会在这里移动图标。", d.describe()),
+                Some((tr("Ignored", "已忽略").into(), NEUTRAL)),
+            );
+            view.actions = vec![(tr("Stop ignoring", "取消忽略").into(), Action::Unignore, SECONDARY)];
+            return view;
         }
         if let Some(r) = profiles::find_similar(&self.rules, d) {
             let n = q(&r.label());
@@ -840,283 +900,216 @@ impl App {
                 .map(|t| display::difference(&t, &d.monitors))
                 .unwrap_or_else(|| tr("The screens changed.", "屏幕变了。").into());
             return View {
-                title: trf!("These screens look like {}", "这套屏幕和{}很像", n),
+                title: trf!("Looks like {}", "很像{}", n),
                 detail: trf!("{} {} is unchanged and no icons were moved.", "{}{}没有被改动，图标也没有被移动。", diff, n),
-                name: Some(self.default_name()),
+                pill: Some((tr("Not saved", "未保存").into(), WARNING)),
+                stage: WARNING,
+                name: Some((tr("Name for a new setup", "新布局的名称").into(), self.default_name())),
                 actions: vec![
-                    (trf!("Update {} with current positions…", "用当前位置更新{}…", n), Action::Adopt(r.id)),
-                    (tr("Save as a new setup", "另存为新布局").into(), Action::SaveNew),
-                    (tr("Ignore", "忽略").into(), Action::Ignore),
+                    (tr("Update saved setup…", "更新已保存的布局…").into(), Action::Adopt(r.id), PRIMARY),
+                    (tr("Save as new", "另存为新布局").into(), Action::SaveNew, SECONDARY),
+                    (tr("Ignore", "忽略").into(), Action::Ignore, SECONDARY),
                 ],
+                similar: Some(r.id),
             };
         }
-        let default_name = self.default_name();
+        let name = Some((tr("Setup name", "布局名称").to_string(), self.default_name()));
         if self.rules.is_empty() {
             return View {
                 title: tr("Save your first screen setup", "保存你的第一个屏幕布局").into(),
                 detail: tr(
-                    "Arrange your desktop icons the way you like on these screens, name the setup and save. When you come back to these screens, IconHarbor puts the icons back. Setups you haven't saved are never touched.",
-                    "先在这套屏幕上把桌面图标摆好，起个名字再保存。以后接回这套屏幕时，IconHarbor 会自动把图标放回原位。没保存过的屏幕组合不会被改动。",
+                    "Arrange your desktop icons on these screens, name the setup and save. When these screens come back, IconHarbor puts the icons back. Setups you haven't saved are never touched.",
+                    "先在这套屏幕上把桌面图标摆好，起个名字再保存。以后接回这套屏幕时，IconHarbor 会把图标放回原位。没保存过的屏幕组合不会被改动。",
                 )
                 .into(),
-                name: Some(default_name),
-                actions: vec![(tr("Save this setup", "保存这个布局").into(), Action::SaveNew)],
+                pill: None,
+                stage: NEUTRAL,
+                name,
+                actions: vec![(tr("Save this setup", "保存这个布局").into(), Action::SaveNew, PRIMARY)],
+                similar: None,
             };
         }
         View {
-            title: tr("New screen setup, not saved", "新的屏幕组合，还没有保存").into(),
+            title: tr("New screen setup", "新的屏幕组合").into(),
             detail: trf!(
                 "{} · Icons were not moved. Arrange your icons and save to have them restored next time.",
                 "{} · 图标没有被改动。摆好图标后保存，下次接回这套屏幕时会自动恢复。",
                 d.describe()
             ),
-            name: Some(default_name),
+            pill: Some((tr("Not saved", "未保存").into(), NEUTRAL)),
+            stage: NEUTRAL,
+            name,
             actions: vec![
-                (tr("Save as a new setup", "保存为新布局").into(), Action::SaveNew),
-                (tr("Ignore", "忽略").into(), Action::Ignore),
+                (tr("Save setup", "保存布局").into(), Action::SaveNew, PRIMARY),
+                (tr("Ignore", "忽略").into(), Action::Ignore, SECONDARY),
             ],
+            similar: None,
         }
     }
 
     /// Push the current state to the window and tray.
     fn refresh(&mut self) {
         let view = self.view();
-        let h = self.hwnd;
-        let busy = self.busy.as_ref().is_some_and(|j| j.manual());
-        let key = format!("{}|{}|{:?}|{:?}|{}", view.title, view.detail, view.name.is_some(), view.actions, self.update_key());
+        let ui = self.ui.clone_strong();
+        let (tile_list, aspect, spoken) = tiles(&self.disp);
+        let pill = view.pill.clone().unwrap_or_default();
+        let key = format!(
+            "{}|{}|{:?}|{:?}|{}|{:?}|{}",
+            view.title,
+            view.detail,
+            view.pill,
+            view.name,
+            view.stage,
+            view.actions.iter().map(|a| (&a.0, a.2)).collect::<Vec<_>>(),
+            spoken
+        );
         if key != self.view_key {
-            let name_changed = self.view_key.split('|').nth(0) != Some(view.title.as_str());
+            let title_changed = !self.view_key.starts_with(&format!("{}|", view.title));
             self.view_key = key;
-            set_text(item(h, ID_TITLE), &view.title);
-            set_text(item(h, ID_DETAIL), &view.detail);
-            let name = item(h, ID_NAME);
-            show(name, view.name.is_some());
-            if let Some(n) = &view.name {
-                if name_changed || get_text(name).trim().is_empty() {
-                    set_text(name, n);
+            ui.set_status_title(ss(&view.title));
+            ui.set_detail(ss(&view.detail));
+            ui.set_pill_text(ss(&pill.0));
+            ui.set_pill_tone(pill.1);
+            ui.set_stage_tone(view.stage);
+            ui.set_matched(self.visit.matched.is_some() && view.stage == NEUTRAL);
+            ui.set_tiles(model(tile_list));
+            ui.set_aspect(aspect);
+            ui.set_stage_description(ss(&spoken));
+            ui.set_show_name(view.name.is_some());
+            if let Some((label, suggested)) = &view.name {
+                ui.set_name_label(ss(label));
+                if title_changed || ui.get_name_text().trim().is_empty() {
+                    ui.set_name_text(ss(suggested));
                 }
             }
             self.actions = view.actions.iter().map(|a| a.1.clone()).collect();
-            self.refresh_updates();
-            for i in 0..3 {
-                let b = item(h, ID_ACT + i);
-                match view.actions.get(i as usize) {
-                    Some((label, _)) => {
-                        set_text(b, label);
-                        show(b, true);
-                    }
-                    None => show(b, false),
-                }
-            }
-            self.layout();
-            let accent = self.matched().is_some();
-            DIAGRAM.with(|dg| {
-                *dg.borrow_mut() = Diagram {
-                    monitors: self.disp.monitors.clone(),
-                    accent,
-                }
-            });
-            unsafe {
-                let _ = InvalidateRect(Some(h), None, true);
-            }
+            ui.set_actions(model(view.actions.iter().map(|a| ActionItem { label: ss(&a.0), kind: a.2 }).collect()));
         }
-        for i in 0..3 {
-            enable(item(h, ID_ACT + i), !busy);
-        }
-        enable(item(h, ID_E_APPLY), self.busy.is_none() && self.selected.is_some());
-        enable(item(h, ID_E_DELETE), self.busy.is_none() && self.selected.is_some());
-        let pre = std::path::Path::new(&crate::util::data("Before.json")).exists() && self.matched().is_some_and(|r| r.allow_undo);
-        show(item(h, ID_PREINSTALL), pre);
+        ui.set_busy(self.busy.as_ref().is_some_and(|j| j.manual()));
+        self.push_rows(view.similar);
+        self.push_menu();
+        self.push_updates();
 
-        let tip = format!("IconHarbor · {}", crate::util::clip(&view.title, 100));
+        let tip = match &view.pill {
+            Some((p, _)) => format!("IconHarbor · {} · {}", crate::util::clip(&view.title, 60), p),
+            None => format!("IconHarbor · {}", crate::util::clip(&view.title, 100)),
+        };
         if tip != self.tip {
             self.tip = tip;
             self.tray(NIM_MODIFY);
         }
     }
 
-    fn px(&self, v: i32) -> i32 {
-        v * self.dpi as i32 / 96
-    }
-
-    fn text_width(&self, s: &str) -> i32 {
-        unsafe {
-            let dc = GetDC(Some(self.hwnd));
-            let old = SelectObject(dc, self.fonts.normal.into());
-            let w: Vec<u16> = s.encode_utf16().collect();
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &w, &mut size);
-            SelectObject(dc, old);
-            ReleaseDC(Some(self.hwnd), dc);
-            size.cx
-        }
-    }
-
-    /// Position every control. Logical width is 560.
-    fn layout(&self) {
-        let h = self.hwnd;
-        let m = 20;
-        let width = 560;
-        let inner = width - 2 * m;
-        let place = |id: i32, x: i32, y: i32, w: i32, hh: i32| unsafe {
-            let _ = MoveWindow(item(h, id), self.px(x), self.px(y), self.px(w), self.px(hh), true);
-        };
-        let mut y = 160;
-        place(ID_TITLE, m, y, inner, 28);
-        y += 30;
-        let detail = get_text(item(h, ID_DETAIL));
-        let lines = detail.lines().count().max(1) as i32;
-        let wrap = (self.text_width(&detail) / self.px(inner).max(1)) as i32;
-        let dh = 20 * (lines + wrap).clamp(1, 5);
-        place(ID_DETAIL, m, y, inner, dh);
-        y += dh + 10;
-        if unsafe { IsWindowVisible(item(h, ID_NAME)).as_bool() } || self.actions.iter().any(|a| *a == Action::SaveNew) {
-            place(ID_NAME, m, y, 300, 26);
-            y += 34;
-        }
-        let mut x = m;
-        for i in 0..3 {
-            if let Some(_) = self.actions.get(i as usize) {
-                let label = get_text(item(h, ID_ACT + i));
-                let w = (self.text_width(&label) * 96 / self.dpi as i32 + 28).max(96);
-                place(ID_ACT + i, x, y, w, 30);
-                x += w + 8;
-            }
-        }
-        y += 48;
-        place(ID_LIST_HEAD, m, y, inner, 22);
-        y += 24;
-        place(ID_LIST, m, y, inner, 120);
-        place(ID_EMPTY, m + 12, y + 40, inner - 24, 40);
-        y += 128;
-        if self.selected.is_some() {
-            place(ID_L_NAME, m, y, 200, 18);
-            place(ID_L_SCOPE, m + 210, y, 230, 18);
-            place(ID_L_SETTLE, m + 450, y, 70, 18);
-            y += 20;
-            place(ID_E_NAME, m, y, 200, 26);
-            place(ID_E_SCOPE, m + 210, y, 230, 300);
-            place(ID_E_SETTLE, m + 450, y, 70, 26);
-            y += 32;
-            place(ID_E_CLIENT, m, y, 250, 26);
-            place(ID_E_APPLY, m + 290, y, 110, 30);
-            place(ID_E_DELETE, m + 410, y, 110, 30);
-            y += 46;
-        } else if !self.rules.is_empty() {
-            place(ID_HINT, m, y, inner, 20);
-            y += 32;
-        } else {
-            y += 8;
-        }
-        if self.offered().is_some() {
-            place(ID_UPD_TEXT, m, y, inner, 20);
-            y += 24;
-            let mut x = m;
-            for id in [ID_UPD_GO, ID_UPD_NOTES, ID_UPD_SKIP] {
-                let w = (self.text_width(&get_text(item(h, id))) * 96 / self.dpi as i32 + 28).max(96);
-                place(id, x, y, w, 30);
-                x += w + 8;
-            }
-            y += 46;
-        }
-        place(ID_STARTUP, m, y, 170, 26);
-        place(ID_FOLDER, m + 176, y, 120, 28);
-        place(ID_LOG, m + 302, y, 90, 28);
-        place(ID_PREINSTALL, m + 398, y, 122, 28);
-        y += 36;
-        place(ID_AUTO_CHECK, m, y, 290, 26);
-        place(ID_CHECK_NOW, m + 302, y, 120, 28);
-        place(ID_VERSION, m + 428, y + 5, inner - 428, 20);
-        y += 44;
-        let total = y;
-        unsafe {
-            let mut rc = RECT { left: 0, top: 0, right: self.px(width), bottom: self.px(total) };
-            let style = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
-            let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), self.dpi);
-            let _ = SetWindowPos(h, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-        }
-    }
-
-    fn fill_list(&mut self) {
-        let list = item(self.hwnd, ID_LIST);
-        send(list, LVM_DELETEALLITEMS, 0, 0);
-        self.list_ids.clear();
+    /// Update the saved-setups list in place so an open editor keeps its draft.
+    fn push_rows(&mut self, similar: Option<i32>) {
         let current = self.visit.matched;
-        for (i, r) in self.rules.iter().enumerate() {
-            let name = if Some(r.id) == current { format!("● {}", r.name) } else { r.name.clone() };
-            let kind = if r.protocol == 2 { tr("Remote", "远程") } else { tr("Local", "本地") };
-            let screens = format!("{kind} · {}", display::screens(r.count));
-            let saved = saved_time(r).map(ago).unwrap_or_else(|| tr("not yet", "尚未保存").into());
-            lv_insert(list, i as i32, &[&name, &screens, scope_short(r.scope()), &saved]);
-            self.list_ids.push(r.id);
+        let rows: Vec<SetupRow> = self
+            .rules
+            .iter()
+            .map(|r| {
+                let kind = if r.protocol == 2 { tr("Remote", "远程") } else { tr("Local", "本地") };
+                SetupRow {
+                    id: r.id,
+                    name: ss(&r.name),
+                    sub: ss(&format!("{kind} · {} · {}", display::screens(r.count), scope_short(r.scope()))),
+                    saved: ss(&saved_time(r).map(ago).unwrap_or_else(|| tr("Not saved yet", "尚未保存").into())),
+                    current: Some(r.id) == current,
+                    similar: Some(r.id) == similar,
+                }
+            })
+            .collect();
+        let key = rows.iter().map(|r| format!("{}|{}|{}|{}|{}|{};", r.id, r.name, r.sub, r.saved, r.current, r.similar)).collect::<String>();
+        if key == self.rows_key {
+            return;
         }
-        show(item(self.hwnd, ID_EMPTY), self.rules.is_empty());
-        let sel = self.selected.and_then(|id| self.list_ids.iter().position(|x| *x == id));
-        match sel {
-            Some(i) => lv_select(list, i as i32),
-            None => self.selected = None,
+        self.rows_key = key;
+        let same_ids = self.rows.row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| self.rows.row_data(i).is_some_and(|o| o.id == r.id));
+        if same_ids {
+            for (i, r) in rows.into_iter().enumerate() {
+                self.rows.set_row_data(i, r);
+            }
+        } else {
+            self.rows.set_vec(rows);
         }
-        self.fill_editor();
+        if self.selected.is_some_and(|id| self.rule(id).is_none()) {
+            self.select(None);
+        }
     }
 
-    fn fill_editor(&mut self) {
-        let h = self.hwnd;
-        let rule = self.selected.and_then(|id| self.rule(id)).cloned();
-        let combo = item(h, ID_E_SCOPE);
-        send(combo, CB_RESETCONTENT, 0, 0);
-        self.scope_choices.clear();
-        let has = rule.is_some();
-        for id in EDITOR {
-            show(item(h, id), has);
+    fn push_menu(&mut self) {
+        let pre = crate::util::data("Before.json").exists() && self.matched().is_some_and(|r| r.allow_undo);
+        let mut entries = vec![
+            (W_FOLDER, tr("Open data folder", "打开数据文件夹"), false),
+            (W_LOG, tr("View log", "查看日志"), false),
+        ];
+        if pre {
+            entries.push((W_PREINSTALL, tr("Restore pre-install layout…", "恢复安装前的布局…"), false));
         }
-        show(item(h, ID_HINT), !has && !self.rules.is_empty());
-        self.layout();
-        let Some(r) = rule else {
+        if self.paused() {
+            entries.push((W_RESUME, tr("Resume", "继续运行"), true));
+        } else {
+            entries.push((W_PAUSE_HOUR, tr("Pause for 1 hour", "暂停 1 小时"), true));
+            entries.push((W_PAUSE, tr("Pause until resumed", "暂停，直到手动继续"), false));
+        }
+        let checking = self.updates.checking.is_some();
+        entries.push((W_CHECK, if checking { tr("Checking for updates…", "正在检查更新…") } else { tr("Check for updates", "检查更新") }, true));
+        entries.push((W_AUTO_CHECK, tr("Check for updates automatically", "自动检查更新"), false));
+        entries.push((W_ABOUT, tr("About IconHarbor", "关于 IconHarbor"), true));
+        entries.push((W_EXIT, tr("Exit IconHarbor", "退出 IconHarbor"), false));
+        let auto = self.settings.check_for_updates;
+        let key = format!("{}|{checking}|{auto}", entries.iter().map(|e| e.0.to_string()).collect::<Vec<_>>().join(","));
+        if key != self.menu_key {
+            self.menu_key = key;
+            self.ui.set_menu_entries(model(
+                entries
+                    .into_iter()
+                    .map(|(id, label, sep)| MenuEntry {
+                        id,
+                        label: ss(label),
+                        separator_before: sep,
+                        checkable: id == W_AUTO_CHECK,
+                        checked: id == W_AUTO_CHECK && auto,
+                    })
+                    .collect(),
+            ));
+        }
+    }
+
+    /// Open or close the inline editor for a saved setup.
+    fn select(&mut self, id: Option<i32>) {
+        self.selected = id;
+        let ui = self.ui.clone_strong();
+        let Some(r) = id.and_then(|id| self.rule(id)).cloned() else {
+            self.selected = None;
+            ui.set_selected_id(-1);
             return;
         };
-        set_text(item(h, ID_E_NAME), &r.name);
-        set_text(item(h, ID_E_SETTLE), &r.settle_seconds.to_string());
         self.scope_choices = if r.protocol == 2 { vec![Scope::Exact, Scope::Count] } else { vec![Scope::Exact, Scope::Monitors, Scope::Count] };
-        for s in &self.scope_choices {
-            let w = wide(scope_label(*s));
-            send(combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
-        }
-        let cur = self.scope_choices.iter().position(|s| *s == r.scope()).unwrap_or(0);
-        send(combo, CB_SETCURSEL, cur, 0);
-        let client = item(h, ID_E_CLIENT);
-        show(client, r.protocol == 2);
-        set_checked(client, r.client.as_deref().is_some_and(|c| !c.is_empty()));
+        ui.set_edit_name(ss(&r.name));
+        ui.set_edit_settle(ss(&r.settle_seconds.to_string()));
+        ui.set_scope_options(model(self.scope_choices.iter().map(|s| ss(scope_label(*s))).collect()));
+        ui.set_edit_scope(self.scope_choices.iter().position(|s| *s == r.scope()).unwrap_or(0) as i32);
+        ui.set_show_client(r.protocol == 2);
+        ui.set_edit_client(r.client.as_deref().is_some_and(|c| !c.is_empty()));
+        ui.set_selected_id(r.id);
     }
 
-    fn select_row(&mut self) {
-        let list = item(self.hwnd, ID_LIST);
-        let i = send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-        let id = if i >= 0 { self.list_ids.get(i as usize).copied() } else { None };
-        if id != self.selected {
-            self.selected = id;
-            self.fill_editor();
-            self.refresh();
-        }
-    }
-
-    /// Apply the edit panel. Returns a message for the user, if any.
+    /// Apply the inline editor. Returns a message for the user, if any.
     fn apply_edit(&mut self) -> Option<String> {
-        let h = self.hwnd;
         let id = self.selected?;
-        let name = get_text(item(h, ID_E_NAME)).trim().to_string();
+        let ui = self.ui.clone_strong();
+        let name = ui.get_edit_name().trim().to_string();
         if name.is_empty() {
             return Some(tr("Enter a name.", "请输入名称。").into());
         }
-        let settle: u32 = match get_text(item(h, ID_E_SETTLE)).trim().parse() {
+        let settle: u32 = match ui.get_edit_settle().trim().parse() {
             Ok(n) if (2..=300).contains(&n) => n,
             _ => return Some(tr("Wait time must be 2–300 seconds.", "等待时间需为 2–300 秒。").into()),
         };
-        let pick = send(item(h, ID_E_SCOPE), CB_GETCURSEL, 0, 0);
-        let scope = self.scope_choices.get(pick.max(0) as usize).copied().unwrap_or(Scope::Exact);
+        let scope = self.scope_choices.get(ui.get_edit_scope().max(0) as usize).copied().unwrap_or(Scope::Exact);
         let is_current = self.visit.matched == Some(id);
         let topo = self.disp.topology();
-        let client_on = checked(item(h, ID_E_CLIENT));
+        let client_on = ui.get_edit_client();
         let client_now = self.disp.client.clone();
         let r = self.rules.iter_mut().find(|r| r.id == id)?;
         let mut next = r.clone();
@@ -1149,13 +1142,12 @@ impl App {
         if !self.save_rules() {
             return Some(tr("Could not save. See the log.", "保存失败，请查看日志。").into());
         }
-        self.fill_list();
+        self.select(None);
         self.tick();
         None
     }
 
-    fn delete_selected(&mut self) {
-        let Some(id) = self.selected else { return };
+    fn delete_rule(&mut self, id: i32) {
         let Some(pos) = self.rules.iter().position(|r| r.id == id) else { return };
         let r = self.rules.remove(pos);
         if self.save_rules() {
@@ -1165,9 +1157,23 @@ impl App {
         } else {
             self.rules.insert(pos, r);
         }
-        self.selected = None;
-        self.fill_list();
+        self.select(None);
         self.tick();
+    }
+
+    fn dialog(&mut self, title: &str, text: &str, ok: &str, cancel: bool, danger: bool, pending: Pending) {
+        let ui = &self.ui;
+        ui.set_dialog_title(ss(title));
+        ui.set_dialog_text(ss(text));
+        ui.set_dialog_ok(ss(ok));
+        ui.set_dialog_cancel(cancel);
+        ui.set_dialog_danger(danger);
+        ui.set_dialog_visible(true);
+        self.pending = Some(pending);
+    }
+
+    fn notify(&mut self, text: &str) {
+        self.dialog("IconHarbor", text, tr("OK", "好"), false, false, Pending::Nothing);
     }
 
     /// Starts the daily release check when it is due.
@@ -1187,7 +1193,7 @@ impl App {
 
     fn check_release(&mut self, manual: bool) {
         let u = &mut self.updates;
-        if u.checking.is_some() || u.downloading {
+        if u.checking.is_some() || u.downloading || u.installing.is_some() {
             return;
         }
         u.checking = Some(manual);
@@ -1228,11 +1234,16 @@ impl App {
         self.updates.found.as_ref().filter(|r| r.version != skipped)
     }
 
-    /// Handles a worker result. Returns a message, and whether to offer the release page with it.
-    fn release_done(&mut self, msg: ReleaseMsg) -> Option<(String, bool)> {
+    fn release_page(&self) -> String {
+        self.updates.found.as_ref().map(|r| r.page.clone()).unwrap_or_else(|| release::RELEASES.into())
+    }
+
+    /// Handles a worker result, telling the user in the window when needed.
+    fn release_done(&mut self, msg: ReleaseMsg) {
         let now = Instant::now();
         let current = crate::update::show(crate::update::current());
-        match msg {
+        // A message, and whether to offer the release page with it.
+        let reply: Option<(String, bool)> = match msg {
             ReleaseMsg::Checked(manual, Ok(Some(r))) => {
                 self.updates.checking = None;
                 self.updates.next_check = now + Duration::from_secs(24 * 3600);
@@ -1284,30 +1295,36 @@ impl App {
                 log(&format!("Update download failed: {e}"));
                 Some((trf!("Could not download the update.\n\n{}", "无法下载更新。\n\n{}", e), true))
             }
+        };
+        match reply {
+            Some((text, false)) => self.notify(&text),
+            Some((text, true)) => {
+                let page = self.release_page();
+                self.dialog(
+                    tr("Update", "更新"),
+                    &format!("{text}\n\n{}", tr("Open the release page to download it yourself?", "要打开发布页面手动下载吗？")),
+                    tr("Open release page", "打开发布页面"),
+                    true,
+                    false,
+                    Pending::OpenPage(page),
+                );
+            }
+            None => {}
         }
     }
 
-    /// State of the update row and the check button, for change detection.
-    fn update_key(&self) -> String {
+    /// Show or hide the update banner.
+    fn push_updates(&mut self) {
         let u = &self.updates;
-        format!(
-            "{:?}|{:?}|{}|{}",
-            self.offered().map(|r| r.version),
-            u.checking,
-            u.downloading,
-            u.installing.is_some()
-        )
-    }
-
-    fn refresh_updates(&self) {
-        let h = self.hwnd;
-        let u = &self.updates;
-        let offered = self.offered();
-        for id in UPDATE_ROW {
-            show(item(h, id), offered.is_some());
+        let offered = self.offered().map(|r| r.version);
+        let key = format!("{:?}|{:?}|{}|{}", offered, u.checking, u.downloading, u.installing.is_some());
+        if key == self.updates.key {
+            return;
         }
-        if let Some(r) = offered {
-            let v = crate::update::show(r.version);
+        let ui = &self.ui;
+        ui.set_update_visible(offered.is_some());
+        if let Some(v) = offered {
+            let v = crate::update::show(v);
             let text = if u.installing.is_some() {
                 trf!("Installing IconHarbor {}…", "正在安装 IconHarbor {}…", v)
             } else if u.downloading {
@@ -1320,14 +1337,12 @@ impl App {
                     crate::update::show(crate::update::current())
                 )
             };
-            set_text(item(h, ID_UPD_TEXT), &text);
+            ui.set_update_text(ss(&text));
             let idle = !u.downloading && u.installing.is_none();
-            enable(item(h, ID_UPD_GO), idle && u.checking.is_none());
-            enable(item(h, ID_UPD_SKIP), idle);
+            ui.set_update_go_enabled(idle && u.checking.is_none());
+            ui.set_update_skip_enabled(idle);
         }
-        let check = item(h, ID_CHECK_NOW);
-        set_text(check, if u.checking.is_some() { tr("Checking…", "正在检查…") } else { tr("Check now", "立即检查") });
-        enable(check, u.checking.is_none() && !u.downloading && u.installing.is_none());
+        self.updates.key = key;
     }
 
     fn tray(&mut self, msg: NOTIFY_ICON_MESSAGE) {
@@ -1350,7 +1365,7 @@ impl App {
         }
     }
 
-    fn balloon(&self, title: &str, text: &str) {
+    pub fn balloon(&self, title: &str, text: &str) {
         unsafe {
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1366,7 +1381,7 @@ impl App {
         }
     }
 
-    /// Decide what a card button does. Confirmations happen outside the app borrow.
+    /// Decide what a card button does.
     fn plan(&mut self, a: &Action) -> Plan {
         let id = self.visit.matched;
         let n = self.matched().map(|r| q(&r.label())).unwrap_or_default();
@@ -1382,37 +1397,38 @@ impl App {
                 None => Plan::None,
             },
             Action::Overwrite => match id {
-                Some(id) => Plan::Confirm(
-                    trf!(
-                        "Save the current icon positions as {}? The previous positions are kept as a backup.",
-                        "用当前的图标位置覆盖{}？原来的位置会保留一份备份。",
+                Some(id) => Plan::Confirm {
+                    title: tr("Replace saved positions?", "替换已保存的位置？").into(),
+                    text: trf!(
+                        "The current icon positions become the saved positions for {}. The previous positions are kept as a backup.",
+                        "当前的图标位置会成为{}保存的位置。原来的位置会保留一份备份。",
                         n
                     ),
-                    Job::Save(id),
-                ),
+                    ok: tr("Replace", "替换").into(),
+                    job: Job::Save(id),
+                },
                 None => Plan::None,
             },
             Action::UndoRestore => id.map_or(Plan::None, |id| Plan::Start(Job::Revert(id))),
             Action::SaveNew => {
-                let name = get_text(item(self.hwnd, ID_NAME)).trim().to_string();
+                let name = self.ui.get_name_text().trim().to_string();
                 if name.is_empty() {
-                    unsafe {
-                        let _ = SetFocus(Some(item(self.hwnd, ID_NAME)));
-                    }
                     return Plan::Message(tr("Enter a name for this setup.", "请给这个布局起个名字。").into());
                 }
                 Plan::Start(Job::Register(name))
             }
             Action::Adopt(rid) => {
                 let rn = self.rule(*rid).map(|r| q(&r.label())).unwrap_or_default();
-                Plan::Confirm(
-                    trf!(
-                        "Use {} for these screens and save the current icon positions for it? It will stop matching its previous screens.",
-                        "让{}改用这套屏幕，并保存当前的图标位置？它将不再匹配原来的屏幕。",
+                Plan::Confirm {
+                    title: trf!("Update {}?", "更新{}？", rn),
+                    text: trf!(
+                        "{} will use these screens and the current icon positions. It stops matching its previous screens.",
+                        "{}会改用这套屏幕和当前的图标位置，不再匹配原来的屏幕。",
                         rn
                     ),
-                    Job::Adopt(*rid),
-                )
+                    ok: tr("Update", "更新").into(),
+                    job: Job::Adopt(*rid),
+                }
             }
             Action::Ignore => {
                 self.settings.ignored.push(self.disp.key());
@@ -1438,10 +1454,36 @@ impl App {
         }
     }
 
-    fn tray_menu(&mut self) -> (HMENU, Vec<usize>) {
+    fn run_plan(&mut self, plan: Plan) {
+        match plan {
+            Plan::Start(job) => self.start(job),
+            Plan::Confirm { title, text, ok, job } => self.dialog(&title, &text, &ok, true, false, Pending::Job(job)),
+            Plan::Message(text) => self.notify(&text),
+            Plan::None => {}
+        }
+        self.tick();
+    }
+
+    fn set_pause(&mut self, p: Pause) {
+        self.pause = p;
+        if p == Pause::Off {
+            self.key.clear();
+            log("Resumed");
+        } else {
+            log("Paused");
+        }
+        self.tick();
+    }
+
+    fn tray_menu(&mut self) -> HMENU {
         unsafe {
             let menu = CreatePopupMenu().unwrap_or_default();
-            let status = Wide::new(&crate::util::clip(&self.view().title, 60));
+            let view = self.view();
+            let status = match &view.pill {
+                Some((p, _)) => format!("{} · {}", crate::util::clip(&view.title, 40), p),
+                None => crate::util::clip(&view.title, 60),
+            };
+            let status = Wide::new(&status);
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.pcwstr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let open = Wide::new(tr("Open IconHarbor", "打开 IconHarbor"));
@@ -1452,10 +1494,9 @@ impl App {
                 let busy = self.updates.downloading || self.updates.installing.is_some() || self.updates.checking.is_some();
                 let _ = AppendMenuW(menu, if busy { MF_STRING | MF_GRAYED } else { MF_STRING }, M_UPDATE, t.pcwstr());
             }
-            let mut keep = vec![];
             if let Some(r) = self.matched() {
                 if !self.paused() && (r.snapshot_path().exists() || r.grid_fallback) {
-                    let t = Wide::new(&trf!("Restore {}", "恢复{}", q(&r.label())));
+                    let t = Wide::new(tr("Restore icons", "恢复图标位置"));
                     let flags = if self.busy.is_some() { MF_STRING | MF_GRAYED } else { MF_STRING };
                     let _ = AppendMenuW(menu, flags, M_RESTORE, t.pcwstr());
                 }
@@ -1472,476 +1513,15 @@ impl App {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let e = Wide::new(tr("Exit", "退出"));
             let _ = AppendMenuW(menu, MF_STRING, M_EXIT, e.pcwstr());
-            keep.push(0);
-            (menu, keep)
+            menu
         }
     }
-}
-
-enum Plan {
-    None,
-    Start(Job),
-    Confirm(String, Job),
-    Message(String),
 }
 
 fn copy_into(dst: &mut [u16], s: &str) {
     let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
     dst[..w.len()].copy_from_slice(&w);
     dst[w.len()] = 0;
-}
-
-#[repr(C)]
-struct LvColumn {
-    mask: u32,
-    fmt: i32,
-    cx: i32,
-    text: *const u16,
-    text_max: i32,
-    sub_item: i32,
-    image: i32,
-    order: i32,
-    cx_min: i32,
-    cx_default: i32,
-    cx_ideal: i32,
-}
-
-#[repr(C)]
-struct LvItem {
-    mask: u32,
-    item: i32,
-    sub_item: i32,
-    state: u32,
-    state_mask: u32,
-    text: *const u16,
-    text_max: i32,
-    image: i32,
-    lparam: isize,
-    indent: i32,
-    group_id: i32,
-    columns: u32,
-    pu_columns: *mut u32,
-    col_fmt: *mut i32,
-    group: i32,
-}
-
-#[repr(C)]
-struct NmListView {
-    hwnd_from: HWND,
-    id_from: usize,
-    code: u32,
-    _pad: u32,
-    item: i32,
-    sub_item: i32,
-    new_state: u32,
-    old_state: u32,
-    changed: u32,
-    action: POINT,
-    lparam: isize,
-}
-
-const LVM_FIRST: u32 = 0x1000;
-const LVM_DELETEALLITEMS: u32 = LVM_FIRST + 9;
-const LVM_GETNEXTITEM: u32 = LVM_FIRST + 12;
-const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
-const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
-const LVM_INSERTITEMW: u32 = LVM_FIRST + 77;
-const LVM_INSERTCOLUMNW: u32 = LVM_FIRST + 97;
-const LVM_SETITEMTEXTW: u32 = LVM_FIRST + 116;
-const LVNI_SELECTED: u32 = 2;
-const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
-const CB_ADDSTRING: u32 = 0x143;
-const CB_GETCURSEL: u32 = 0x147;
-const CB_RESETCONTENT: u32 = 0x14B;
-const CB_SETCURSEL: u32 = 0x14E;
-const EM_SETCUEBANNER: u32 = 0x1501;
-
-fn lv_insert(list: HWND, row: i32, cols: &[&str]) {
-    let first = wide(cols[0]);
-    let it = LvItem {
-        mask: 1, // LVIF_TEXT
-        item: row,
-        sub_item: 0,
-        state: 0,
-        state_mask: 0,
-        text: first.as_ptr(),
-        text_max: 0,
-        image: 0,
-        lparam: 0,
-        indent: 0,
-        group_id: 0,
-        columns: 0,
-        pu_columns: std::ptr::null_mut(),
-        col_fmt: std::ptr::null_mut(),
-        group: 0,
-    };
-    let index = send(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);
-    for (c, text) in cols.iter().enumerate().skip(1) {
-        let w = wide(text);
-        let sub = LvItem { sub_item: c as i32, text: w.as_ptr(), item: index as i32, ..it };
-        send(list, LVM_SETITEMTEXTW, index as usize, &sub as *const _ as isize);
-    }
-}
-
-fn lv_select(list: HWND, row: i32) {
-    let it = LvItem {
-        mask: 8, // LVIF_STATE
-        item: row,
-        sub_item: 0,
-        state: 3, // focused | selected
-        state_mask: 3,
-        text: std::ptr::null(),
-        text_max: 0,
-        image: 0,
-        lparam: 0,
-        indent: 0,
-        group_id: 0,
-        columns: 0,
-        pu_columns: std::ptr::null_mut(),
-        col_fmt: std::ptr::null_mut(),
-        group: 0,
-    };
-    send(list, LVM_SETITEMSTATE, row as usize, &it as *const _ as isize);
-}
-
-fn make_fonts(dpi: u32) -> Fonts {
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut c_void), 0, dpi);
-        let normal = CreateFontIndirectW(&ncm.lfMessageFont);
-        let mut big = ncm.lfMessageFont;
-        big.lfHeight = big.lfHeight * 4 / 3;
-        big.lfWeight = 600;
-        Fonts { normal, title: CreateFontIndirectW(&big) }
-    }
-}
-
-fn create_controls(hwnd: HWND, inst: HINSTANCE) {
-    let mk = |class: PCWSTR, text: &str, style: u32, ex: u32, id: i32| unsafe {
-        let t = Wide::new(text);
-        let _ = CreateWindowExW(
-            WINDOW_EX_STYLE(ex),
-            class,
-            t.pcwstr(),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-            0,
-            0,
-            10,
-            10,
-            Some(hwnd),
-            Some(HMENU(id as isize as *mut c_void)),
-            Some(inst),
-            None,
-        );
-    };
-    let tab = WS_TABSTOP.0;
-    mk(w!("STATIC"), "", 0x80 | 0x4000, 0, ID_TITLE);
-    mk(w!("STATIC"), "", 0x80, 0, ID_DETAIL);
-    mk(w!("EDIT"), "", tab | 0x80, 0x200, ID_NAME);
-    for i in 0..3 {
-        mk(w!("BUTTON"), "", tab | if i == 0 { 1 } else { 0 }, 0, ID_ACT + i);
-    }
-    mk(w!("STATIC"), tr("Saved setups", "已保存的布局"), 0x80, 0, ID_LIST_HEAD);
-    mk(w!("SysListView32"), "", tab | 1 | 4 | 8 | 0x8000, 0x200, ID_LIST);
-    mk(
-        w!("STATIC"),
-        tr("No setups yet. Saved setups appear here.", "还没有保存的布局。保存后会显示在这里。"),
-        0x80 | 1,
-        0,
-        ID_EMPTY,
-    );
-    mk(
-        w!("STATIC"),
-        tr("Select a setup to rename it or change how it is recognised.", "选中一个布局，可以改名或调整识别范围。"),
-        0x80,
-        0,
-        ID_HINT,
-    );
-    mk(w!("STATIC"), tr("Name", "名称"), 0x80, 0, ID_L_NAME);
-    mk(w!("STATIC"), tr("Recognise when", "识别范围"), 0x80, 0, ID_L_SCOPE);
-    mk(w!("STATIC"), tr("Wait (s)", "等待（秒）"), 0x80, 0, ID_L_SETTLE);
-    mk(w!("EDIT"), "", tab | 0x80, 0x200, ID_E_NAME);
-    mk(w!("COMBOBOX"), "", tab | 3 | WS_VSCROLL.0, 0, ID_E_SCOPE);
-    mk(w!("EDIT"), "", tab | 0x2000, 0x200, ID_E_SETTLE);
-    mk(w!("BUTTON"), tr("Only from this remote computer", "仅限当前这台远程电脑"), tab | 3, 0, ID_E_CLIENT);
-    mk(w!("BUTTON"), tr("Save changes", "保存修改"), tab, 0, ID_E_APPLY);
-    mk(w!("BUTTON"), tr("Delete…", "删除…"), tab, 0, ID_E_DELETE);
-    mk(w!("BUTTON"), tr("Start at sign-in", "开机时启动"), tab | 3, 0, ID_STARTUP);
-    mk(w!("BUTTON"), tr("Data folder", "数据文件夹"), tab, 0, ID_FOLDER);
-    mk(w!("BUTTON"), tr("Log", "日志"), tab, 0, ID_LOG);
-    mk(w!("BUTTON"), tr("Pre-install layout", "恢复安装前布局"), tab, 0, ID_PREINSTALL);
-    mk(w!("STATIC"), "", 0x80, 0, ID_UPD_TEXT);
-    mk(w!("BUTTON"), tr("Update now", "立即更新"), tab, 0, ID_UPD_GO);
-    mk(w!("BUTTON"), tr("What's new", "更新内容"), tab, 0, ID_UPD_NOTES);
-    mk(w!("BUTTON"), tr("Skip this version", "跳过这个版本"), tab, 0, ID_UPD_SKIP);
-    mk(w!("BUTTON"), tr("Check for updates automatically", "自动检查更新"), tab | 3, 0, ID_AUTO_CHECK);
-    mk(w!("BUTTON"), tr("Check now", "立即检查"), tab, 0, ID_CHECK_NOW);
-    mk(
-        w!("STATIC"),
-        &trf!("Version {}", "版本 {}", env!("CARGO_PKG_VERSION")),
-        0x80 | 2,
-        0,
-        ID_VERSION,
-    );
-
-    let list = item(hwnd, ID_LIST);
-    send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, 0x20 | 0x10000);
-    let cue = wide(tr("Setup name", "布局名称"));
-    send(item(hwnd, ID_NAME), EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-}
-
-fn set_columns(hwnd: HWND, dpi: u32) {
-    let list = item(hwnd, ID_LIST);
-    // Remove and re-add so widths follow DPI.
-    for _ in 0..4 {
-        send(list, LVM_FIRST + 28, 0, 0); // LVM_DELETECOLUMN
-    }
-    let cols = [
-        (tr("Name", "名称"), 170),
-        (tr("Screens", "屏幕"), 100),
-        (tr("Recognise when", "识别范围"), 150),
-        (tr("Saved", "保存时间"), 92),
-    ];
-    for (i, (t, w)) in cols.iter().enumerate() {
-        let text = wide(t);
-        let c = LvColumn {
-            mask: 0x2 | 0x4, // LVCF_WIDTH | LVCF_TEXT
-            fmt: 0,
-            cx: w * dpi as i32 / 96,
-            text: text.as_ptr(),
-            text_max: 0,
-            sub_item: 0,
-            image: 0,
-            order: 0,
-            cx_min: 0,
-            cx_default: 0,
-            cx_ideal: 0,
-        };
-        send(list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
-    }
-}
-
-fn apply_fonts(hwnd: HWND, f: &Fonts) {
-    unsafe extern "system" fn each(child: HWND, l: LPARAM) -> windows::core::BOOL {
-        let f = &*(l.0 as *const Fonts);
-        let id = GetDlgCtrlID(child);
-        let font = if id == ID_TITLE { f.title } else { f.normal };
-        SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        windows::core::BOOL(1)
-    }
-    unsafe {
-        let _ = EnumChildWindows(Some(hwnd), Some(each), LPARAM(f as *const _ as isize));
-    }
-}
-
-fn paint(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(hwnd, &mut ps);
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let px = |v: i32| v * dpi / 96;
-        let d = DIAGRAM.with(|d| d.borrow().clone());
-        let area = RECT { left: px(20), top: px(16), right: px(540), bottom: px(148) };
-        let bg = CreateSolidBrush(COLORREF(GetSysColor(COLOR_BTNFACE)));
-        FillRect(dc, &area, bg);
-        let _ = DeleteObject(bg.into());
-        if !d.monitors.is_empty() {
-            let minx = d.monitors.iter().map(|m| m.bounds.x).min().unwrap();
-            let miny = d.monitors.iter().map(|m| m.bounds.y).min().unwrap();
-            let maxx = d.monitors.iter().map(|m| m.bounds.x + m.bounds.w).max().unwrap();
-            let maxy = d.monitors.iter().map(|m| m.bounds.y + m.bounds.h).max().unwrap();
-            let (bw, bh) = ((maxx - minx).max(1) as f64, (maxy - miny).max(1) as f64);
-            let (aw, ah) = ((area.right - area.left - px(24)) as f64, (area.bottom - area.top - px(24)) as f64);
-            let s = (aw / bw).min(ah / bh);
-            let ox = area.left as f64 + (area.right - area.left) as f64 / 2.0 - bw * s / 2.0;
-            let oy = area.top as f64 + (area.bottom - area.top) as f64 / 2.0 - bh * s / 2.0;
-            let fill = CreateSolidBrush(if d.accent { ACCENT } else { COLORREF(GetSysColor(COLOR_WINDOW)) });
-            let pen = CreatePen(PS_SOLID, px(1), COLORREF(GetSysColor(COLOR_GRAYTEXT)));
-            let old_b = SelectObject(dc, fill.into());
-            let old_p = SelectObject(dc, pen.into());
-            let font = make_fonts(dpi as u32).normal;
-            let old_f = SelectObject(dc, font.into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, if d.accent { COLORREF(0x00FFFFFF) } else { COLORREF(GetSysColor(COLOR_WINDOWTEXT)) });
-            for (i, m) in d.monitors.iter().enumerate() {
-                let l = (ox + (m.bounds.x - minx) as f64 * s) as i32 + px(2);
-                let t = (oy + (m.bounds.y - miny) as f64 * s) as i32 + px(2);
-                let r = (ox + (m.bounds.x - minx + m.bounds.w) as f64 * s) as i32 - px(2);
-                let b = (oy + (m.bounds.y - miny + m.bounds.h) as f64 * s) as i32 - px(2);
-                let _ = RoundRect(dc, l, t, r, b, px(8), px(8));
-                let mut label = format!("{}\n{}×{}", i + 1, m.bounds.w, m.bounds.h);
-                if m.dpi != 96 {
-                    label.push_str(&format!("
-{}%", m.dpi * 100 / 96));
-                }
-                if m.primary {
-                    label.push('\n');
-                    label.push_str(tr("main", "主显示器"));
-                }
-                let mut text: Vec<u16> = label.encode_utf16().collect();
-                let mut calc = RECT { left: l, top: t, right: r, bottom: b };
-                DrawTextW(dc, &mut text, &mut calc, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
-                let th = calc.bottom - calc.top;
-                let mut rc = RECT { left: l, top: t + ((b - t) - th) / 2, right: r, bottom: b };
-                DrawTextW(dc, &mut text, &mut rc, DT_CENTER | DT_WORDBREAK);
-            }
-            SelectObject(dc, old_b);
-            SelectObject(dc, old_p);
-            SelectObject(dc, old_f);
-            let _ = DeleteObject(fill.into());
-            let _ = DeleteObject(pen.into());
-            let _ = DeleteObject(font.into());
-        }
-        let _ = EndPaint(hwnd, &ps);
-    }
-}
-
-fn open_window(hwnd: HWND) {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            // Centre on the primary work area.
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rc);
-            let mut work = RECT::default();
-            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-            let _ = SetWindowPos(hwnd, None, work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-        }
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    with_app(|a| {
-        a.fill_list();
-        a.visit.probed = None;
-        a.tick();
-    });
-}
-
-fn run_plan(hwnd: HWND, plan: Option<Plan>) {
-    match plan {
-        Some(Plan::Start(job)) => {
-            with_app(|a| a.start(job));
-        }
-        Some(Plan::Confirm(text, job)) => {
-            if confirm(hwnd, &text) {
-                with_app(|a| a.start(job));
-            }
-        }
-        Some(Plan::Message(text)) => message(hwnd, &text),
-        _ => {}
-    }
-    with_app(|a| a.refresh());
-}
-
-fn command(hwnd: HWND, id: i32, code: u32) {
-    match id {
-        ID_ACT..=112 if code == 0 => {
-            let plan = with_app(|a| {
-                let act = a.actions.get((id - ID_ACT) as usize).cloned();
-                act.map(|act| a.plan(&act))
-            })
-            .flatten();
-            run_plan(hwnd, plan);
-            with_app(|a| a.tick());
-        }
-        ID_E_APPLY if code == 0 => {
-            if let Some(Some(msg)) = with_app(|a| a.apply_edit()) {
-                message(hwnd, &msg);
-            }
-        }
-        ID_E_DELETE if code == 0 => {
-            let name = with_app(|a| a.selected.and_then(|id| a.rule(id)).map(|r| q(&r.label()))).flatten();
-            if let Some(n) = name {
-                if confirm(
-                    hwnd,
-                    &trf!(
-                        "Delete {}? Its saved icon positions are removed too (a .bak copy is kept).",
-                        "删除{}？它保存的图标位置也会一起删除（会保留 .bak 备份）。",
-                        n
-                    ),
-                ) {
-                    with_app(|a| a.delete_selected());
-                }
-            }
-        }
-        ID_STARTUP if code == 0 => {
-            let want = checked(item(hwnd, ID_STARTUP));
-            let other = match crate::startup::state() {
-                crate::startup::State::Other(p) if want => Some(p),
-                _ => None,
-            };
-            let ok = match other {
-                Some(p) => confirm(
-                    hwnd,
-                    &trf!(
-                        "Another copy starts at sign-in ({}). Use this copy instead?",
-                        "开机时启动的是另一份 IconHarbor（{}）。改为启动这一份吗？",
-                        p.display()
-                    ),
-                ),
-                None => true,
-            };
-            if ok {
-                if let Err(e) = crate::startup::set(want) {
-                    message(hwnd, &e);
-                }
-            }
-            set_checked(item(hwnd, ID_STARTUP), matches!(crate::startup::state(), crate::startup::State::On));
-        }
-        ID_UPD_GO if code == 0 => {
-            with_app(|a| {
-                a.download_release();
-                a.refresh();
-            });
-        }
-        ID_UPD_NOTES if code == 0 => {
-            let page = with_app(|a| a.updates.found.as_ref().map(|r| r.page.clone())).flatten();
-            shell_open(&page.unwrap_or_else(|| release::RELEASES.into()));
-        }
-        ID_UPD_SKIP if code == 0 => {
-            with_app(|a| {
-                if let Some(r) = &a.updates.found {
-                    a.settings.skipped_update = crate::update::show(r.version);
-                    log(&format!("Skipped version {}", a.settings.skipped_update));
-                    profiles::save_settings(&a.settings);
-                }
-                a.refresh();
-            });
-        }
-        ID_AUTO_CHECK if code == 0 => {
-            let on = checked(item(hwnd, ID_AUTO_CHECK));
-            with_app(|a| {
-                a.settings.check_for_updates = on;
-                profiles::save_settings(&a.settings);
-                if on {
-                    a.updates.next_check = Instant::now();
-                }
-            });
-        }
-        ID_CHECK_NOW if code == 0 => {
-            with_app(|a| {
-                a.check_release(true);
-                a.refresh();
-            });
-        }
-        ID_FOLDER if code == 0 => shell_open(crate::util::root().to_string_lossy().as_ref()),
-        ID_LOG if code == 0 => shell_open(&crate::util::data("IconHarbor.log").to_string_lossy()),
-        ID_PREINSTALL if code == 0 => {
-            let id = with_app(|a| a.visit.matched).flatten();
-            if let Some(id) = id {
-                if confirm(
-                    hwnd,
-                    tr(
-                        "Move icons back to where they were before IconHarbor was installed? Automatic restore and saving stop until the screens change.",
-                        "把图标移回安装 IconHarbor 之前的位置？在屏幕再次变化之前，会停止自动恢复和保存。",
-                    ),
-                ) {
-                    with_app(|a| a.start(Job::PreInstall(id)));
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn shell_open(path: &str) {
@@ -1951,33 +1531,120 @@ fn shell_open(path: &str) {
     }
 }
 
+const WINDOW_WIDTH: f32 = 600.0;
+/// Height used only to place the window on the primary screen before its real size is known.
+const PLACEMENT_HEIGHT: f32 = 640.0;
+
+/// Primary work area (physical) and its height in logical pixels.
+fn primary_work() -> (Option<(RECT, f32)>, f32) {
+    unsafe {
+        let mon = MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return (None, 720.0);
+        }
+        let scale = dx as f32 / 96.0;
+        let work = info.rcWork;
+        (Some((work, scale)), (work.bottom - work.top) as f32 / scale)
+    }
+}
+
+/// Winit creates the window inside the event loop; start it on the primary screen so it gets
+/// that screen's scale. `open_window` centres it once its real size is known.
+fn window_attributes(attrs: slint::winit_030::winit::window::WindowAttributes) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::dpi::PhysicalPosition;
+    let h = PLACEMENT_HEIGHT;
+    match primary_work().0 {
+        Some((work, scale)) => {
+            let (pw, ph) = ((WINDOW_WIDTH * scale) as i32, (h * scale) as i32);
+            let (x, y) = (work.left + (work.right - work.left - pw) / 2, work.top + (work.bottom - work.top - ph) / 2);
+            attrs.with_position(PhysicalPosition::new(x, y))
+        }
+        None => attrs,
+    }
+}
+
+fn hwnd_of(ui: &MainWindow) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = ui.window().window_handle();
+    match handle.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+/// Show the window, centred on the primary work area the first time, and bring it forward.
+fn open_window() {
+    let ui = with_app(|a| {
+        a.visit.probed = None;
+        let first = !a.placed;
+        a.placed = true;
+        (a.ui.clone_strong(), first)
+    });
+    let Some((ui, first)) = ui else { return };
+    if first {
+        let (_, avail) = primary_work();
+        ui.set_max_open_height((avail - 64.0).max(460.0));
+    }
+    let _ = ui.window().show();
+    if first {
+        // The window now exists with its content-based size: centre it on the primary screen.
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(30), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            // Win32 directly: winit's position conversion misplaces windows when a monitor
+            // with a different scale sits left of the primary one.
+            if let (Some((work, _)), _, Some(h)) = (primary_work().0, (), hwnd_of(&ui)) {
+                unsafe {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(h, &mut rc);
+                    let (w, hh) = (rc.right - rc.left, rc.bottom - rc.top);
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        work.left + (work.right - work.left - w) / 2,
+                        work.top + (work.bottom - work.top - hh) / 2,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        });
+    }
+    if ui.window().is_minimized() {
+        ui.window().set_minimized(false);
+    }
+    if let Some(h) = hwnd_of(&ui) {
+        unsafe {
+            let _ = SetForegroundWindow(h);
+        }
+    }
+    with_app(|a| a.tick());
+}
+
 fn menu_command(hwnd: HWND, cmd: usize) {
     match cmd {
-        M_OPEN => open_window(hwnd),
+        M_OPEN => open_window(),
         M_RESTORE => {
-            let plan = with_app(|a| a.plan(&Action::Restore));
-            run_plan(hwnd, plan);
-        }
-        M_PAUSE_HOUR | M_PAUSE => {
             with_app(|a| {
-                a.pause = if cmd == M_PAUSE {
-                    Pause::Forever
-                } else {
-                    Pause::Until(Instant::now() + Duration::from_secs(3600), SystemTime::now() + Duration::from_secs(3600))
-                };
-                log("Paused");
-                a.refresh();
+                let p = a.plan(&Action::Restore);
+                a.run_plan(p);
             });
+        }
+        M_PAUSE_HOUR => {
+            with_app(|a| a.set_pause(Pause::Until(Instant::now() + Duration::from_secs(3600), SystemTime::now() + Duration::from_secs(3600))));
+        }
+        M_PAUSE => {
+            with_app(|a| a.set_pause(Pause::Forever));
         }
         M_RESUME => {
-            with_app(|a| {
-                a.pause = Pause::Off;
-                a.key.clear();
-                a.tick();
-            });
+            with_app(|a| a.set_pause(Pause::Off));
         }
         M_UPDATE => {
-            open_window(hwnd);
+            open_window();
             with_app(|a| {
                 a.download_release();
                 a.refresh();
@@ -1990,6 +1657,227 @@ fn menu_command(hwnd: HWND, cmd: usize) {
     }
 }
 
+/// The "···" menu in the window.
+fn window_menu(id: i32) {
+    match id {
+        W_FOLDER => shell_open(crate::util::root().to_string_lossy().as_ref()),
+        W_LOG => shell_open(&crate::util::data("IconHarbor.log").to_string_lossy()),
+        W_PREINSTALL => {
+            with_app(|a| {
+                if let Some(rid) = a.visit.matched {
+                    a.dialog(
+                        tr("Restore the pre-install layout?", "恢复安装前的布局？"),
+                        tr(
+                            "Icons move back to where they were before IconHarbor was installed. Automatic restore and saving stop until the screens change.",
+                            "图标会移回安装 IconHarbor 之前的位置。在屏幕再次变化之前，会停止自动恢复和保存。",
+                        ),
+                        tr("Restore", "恢复"),
+                        true,
+                        false,
+                        Pending::Job(Job::PreInstall(rid)),
+                    );
+                }
+            });
+        }
+        W_PAUSE_HOUR => {
+            with_app(|a| a.set_pause(Pause::Until(Instant::now() + Duration::from_secs(3600), SystemTime::now() + Duration::from_secs(3600))));
+        }
+        W_PAUSE => {
+            with_app(|a| a.set_pause(Pause::Forever));
+        }
+        W_RESUME => {
+            with_app(|a| a.set_pause(Pause::Off));
+        }
+        W_CHECK => {
+            with_app(|a| {
+                a.check_release(true);
+                a.refresh();
+            });
+        }
+        W_AUTO_CHECK => {
+            with_app(|a| {
+                a.settings.check_for_updates = !a.settings.check_for_updates;
+                profiles::save_settings(&a.settings);
+                if a.settings.check_for_updates {
+                    a.updates.next_check = Instant::now();
+                }
+                a.tick();
+            });
+        }
+        W_ABOUT => {
+            with_app(|a| a.ui.set_about_visible(true));
+        }
+        W_EXIT => {
+            if let Some(h) = with_app(|a| a.hwnd) {
+                unsafe {
+                    let _ = DestroyWindow(h);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn startup_toggled(want: bool) {
+    with_app(|a| {
+        let other = match crate::startup::state() {
+            crate::startup::State::Other(p) if want => Some(p),
+            _ => None,
+        };
+        match other {
+            Some(p) => a.dialog(
+                tr("Start this copy at sign-in?", "开机时启动这一份？"),
+                &trf!(
+                    "Another copy starts at sign-in ({}). Use this copy instead?",
+                    "开机时启动的是另一份 IconHarbor（{}）。改为启动这一份吗？",
+                    p.display()
+                ),
+                tr("Use this copy", "改为这一份"),
+                true,
+                false,
+                Pending::Startup,
+            ),
+            None => {
+                if let Err(e) = crate::startup::set(want) {
+                    a.notify(&e);
+                }
+            }
+        }
+        a.ui.set_startup(matches!(crate::startup::state(), crate::startup::State::On));
+    });
+}
+
+fn dialog_done(ok: bool) {
+    with_app(|a| {
+        a.ui.set_dialog_visible(false);
+        let pending = a.pending.take();
+        if !ok {
+            return;
+        }
+        match pending {
+            Some(Pending::Job(job)) => {
+                a.start(job);
+                a.tick();
+            }
+            Some(Pending::Delete(id)) => a.delete_rule(id),
+            Some(Pending::Startup) => {
+                if let Err(e) = crate::startup::set(true) {
+                    a.notify(&e);
+                }
+                a.ui.set_startup(matches!(crate::startup::state(), crate::startup::State::On));
+            }
+            Some(Pending::OpenPage(page)) => shell_open(&page),
+            _ => {}
+        }
+    });
+}
+
+/// The update banner's buttons.
+fn update_clicked(i: i32) {
+    with_app(|a| {
+        match i {
+            0 => a.download_release(),
+            1 => shell_open(&a.release_page()),
+            2 => {
+                if let Some(r) = &a.updates.found {
+                    a.settings.skipped_update = crate::update::show(r.version);
+                    log(&format!("Skipped version {}", a.settings.skipped_update));
+                    profiles::save_settings(&a.settings);
+                }
+            }
+            _ => {}
+        }
+        a.refresh();
+    });
+}
+
+fn set_strings(ui: &MainWindow) {
+    let t = ui.global::<T>();
+    t.set_font(ss(if is_zh() { "Microsoft YaHei UI" } else { "Segoe UI Variable Text" }));
+    t.set_saved_setups(ss(tr("Saved setups", "已保存的布局")));
+    t.set_click_to_edit(ss(tr("Select a setup to edit it", "点一个布局可以编辑")));
+    t.set_no_setups(ss(tr("No saved setups yet. They will appear here.", "还没有保存的布局，保存后会显示在这里。")));
+    t.set_startup(ss(tr("Start at sign-in", "开机时启动")));
+    t.set_more(ss(tr("More", "更多")));
+    t.set_main_screen(ss(tr("Main", "主屏")));
+    t.set_current(ss(tr("Current", "当前")));
+    t.set_similar(ss(tr("Similar", "相似")));
+    t.set_name(ss(tr("Name", "名称")));
+    t.set_wait_seconds(ss(tr("Wait (seconds)", "等待（秒）")));
+    t.set_recognise(ss(tr("Recognise this setup when", "什么情况下识别为这个布局")));
+    t.set_client_only(ss(tr("Only from this remote computer", "仅限当前这台远程电脑")));
+    t.set_delete(ss(tr("Delete…", "删除…")));
+    t.set_cancel(ss(tr("Cancel", "取消")));
+    t.set_save_changes(ss(tr("Save changes", "保存修改")));
+    t.set_ok(ss(tr("OK", "好")));
+    t.set_about_title(ss(&format!("IconHarbor {}", env!("CARGO_PKG_VERSION"))));
+    t.set_about_text(ss(tr(
+        "Remembers where your desktop icons go on each screen setup and puts them back when that setup returns. Your layouts stay on this PC.",
+        "为每套屏幕记住桌面图标的位置，接回这套屏幕时把图标放回原位。布局只保存在这台电脑上。",
+    )));
+    t.set_close(ss(tr("Close", "关闭")));
+    t.set_update_now(ss(tr("Update now", "立即更新")));
+    t.set_whats_new(ss(tr("What's new", "更新内容")));
+    t.set_skip_version(ss(tr("Skip this version", "跳过这个版本")));
+}
+
+fn apply_theme(ui: &MainWindow) {
+    let (light, dark) = accent_colors();
+    let theme = ui.global::<Theme>();
+    theme.set_accent_light(light);
+    theme.set_accent_dark(dark);
+    match std::env::var("ICONHARBOR_THEME").as_deref() {
+        Ok("dark") => ui.invoke_force_scheme(true),
+        Ok("light") => ui.invoke_force_scheme(false),
+        _ => {}
+    }
+}
+
+fn wire(ui: &MainWindow) {
+    ui.on_action(|i| {
+        with_app(|a| {
+            if let Some(act) = a.actions.get(i as usize).cloned() {
+                let p = a.plan(&act);
+                a.run_plan(p);
+            }
+        });
+    });
+    ui.on_select(|id| {
+        with_app(|a| {
+            let next = if a.selected == Some(id) { None } else { Some(id) };
+            a.select(next);
+        });
+    });
+    ui.on_save_edit(|| {
+        with_app(|a| {
+            if let Some(msg) = a.apply_edit() {
+                a.notify(&msg);
+            }
+        });
+    });
+    ui.on_delete_edit(|| {
+        with_app(|a| {
+            let Some(id) = a.selected else { return };
+            let n = a.rule(id).map(|r| q(&r.label())).unwrap_or_default();
+            a.dialog(
+                &trf!("Delete {}?", "删除{}？", n),
+                tr(
+                    "Its saved icon positions are removed too. A .bak copy stays in the data folder.",
+                    "它保存的图标位置也会一起删除，数据文件夹里会保留一份 .bak 备份。",
+                ),
+                tr("Delete", "删除"),
+                true,
+                true,
+                Pending::Delete(id),
+            );
+        });
+    });
+    ui.on_toggle_startup(startup_toggled);
+    ui.on_menu(window_menu);
+    ui.on_dialog_done(dialog_done);
+    ui.on_update(update_clicked);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let taskbar = with_app(|a| a.taskbar_created).unwrap_or(0);
     match msg {
@@ -1998,23 +1886,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CHILD_DONE => {
-            loop {
-                let next = with_app(|a| a.runner.rx.try_recv().ok()).flatten();
-                let Some((job, outcome)) = next else { break };
-                if let Some(Some(text)) = with_app(|a| a.finished(job, outcome)) {
-                    message(hwnd, &text);
+            with_app(|a| {
+                while let Ok((job, outcome)) = a.runner.rx.try_recv() {
+                    if let Some(text) = a.finished(job, outcome) {
+                        a.notify(&text);
+                    }
                 }
-            }
-            with_app(|a| a.drive());
+                a.drive();
+            });
             LRESULT(0)
         }
         WM_TRAY => {
             let event = (lp.0 & 0xffff) as u32;
             match event {
-                x if x == NIN_SELECT || x == NIN_SELECT + 1 || x == NIN_BALLOONUSERCLICK => open_window(hwnd),
+                x if x == NIN_SELECT || x == NIN_SELECT + 1 || x == NIN_BALLOONUSERCLICK => open_window(),
                 WM_CONTEXTMENU => {
-                    let built = with_app(|a| a.tray_menu());
-                    if let Some((menu, _)) = built {
+                    if let Some(menu) = with_app(|a| a.tray_menu()) {
                         let x = (wp.0 & 0xffff) as i16 as i32;
                         let y = ((wp.0 >> 16) & 0xffff) as i16 as i32;
                         let _ = SetForegroundWindow(hwnd);
@@ -2028,31 +1915,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SHOW_MAIN => {
-            open_window(hwnd);
+            open_window();
             LRESULT(0)
         }
         WM_RELEASE => {
-            loop {
-                let next = with_app(|a| a.updates.rx.try_recv().ok()).flatten();
-                let Some(m) = next else { break };
-                let reply = with_app(|a| {
-                    let reply = a.release_done(m);
-                    a.refresh();
-                    reply
-                })
-                .flatten();
-                if let Some((text, offer_page)) = reply {
-                    if !offer_page {
-                        message(hwnd, &text);
-                    } else {
-                        let ask = format!("{text}\n\n{}", tr("Open the release page to download it yourself?", "要打开发布页面手动下载吗？"));
-                        if confirm(hwnd, &ask) {
-                            let page = with_app(|a| a.updates.found.as_ref().map(|r| r.page.clone())).flatten();
-                            shell_open(&page.unwrap_or_else(|| release::RELEASES.into()));
-                        }
-                    }
+            with_app(|a| {
+                while let Ok(m) = a.updates.rx.try_recv() {
+                    a.release_done(m);
                 }
-            }
+                a.refresh();
+            });
             LRESULT(0)
         }
         WM_EXIT_FOR_UPDATE => {
@@ -2060,61 +1932,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let id = (wp.0 & 0xffff) as i32;
-            let code = ((wp.0 >> 16) & 0xffff) as u32;
-            command(hwnd, id, code);
-            LRESULT(0)
-        }
-        WM_NOTIFY => {
-            let nm = &*(lp.0 as *const NmListView);
-            if nm.id_from == ID_LIST as usize && nm.code == LVN_ITEMCHANGED && nm.changed & 8 != 0 {
-                with_app(|a| a.select_row());
-            }
-            LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC => {
-            let dc = HDC(wp.0 as *mut c_void);
-            SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-            let id = GetDlgCtrlID(HWND(lp.0 as *mut c_void));
-            let grey = id == ID_EMPTY || id == ID_HINT || id == ID_VERSION;
-            SetTextColor(dc, COLORREF(GetSysColor(if grey { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT })));
-            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
-        }
-        WM_PAINT => {
-            paint(hwnd);
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            let dpi = (wp.0 & 0xffff) as u32;
-            let rc = &*(lp.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            with_app(|a| {
-                a.dpi = dpi;
-                a.fonts = make_fonts(dpi);
-                apply_fonts(hwnd, &a.fonts);
-                set_columns(hwnd, dpi);
-                a.view_key.clear();
-                a.fill_list();
-                a.refresh();
-            });
-            LRESULT(0)
-        }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE => {
             with_app(|a| a.tick());
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_CLOSE => {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            LRESULT(0)
+        WM_SETTINGCHANGE => {
+            with_app(|a| {
+                apply_theme(&a.ui);
+                a.tick();
+            });
+            allow_dark_menus();
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
-            with_app(|_| {
+            with_app(|a| {
                 let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = a.ui.window().hide();
             });
             log("Exited");
-            PostQuitMessage(0);
+            let _ = slint::quit_event_loop();
             LRESULT(0)
         }
         m if m == taskbar && m != 0 => {
@@ -2143,6 +1980,9 @@ pub fn run() {
         let mutex = windows::Win32::System::Threading::CreateMutexW(None, true, lock.pcwstr());
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
                 let _ = PostMessageW(Some(h), WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
             }
             return;
@@ -2150,39 +1990,49 @@ pub fn run() {
         // Only the tray instance may remove the download; a second launch could race the installer.
         release::cleanup();
         crate::shell::init_com();
-        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES };
-        let _ = InitCommonControlsEx(&icc);
+        allow_dark_menus();
+        // Software Skia: no GPU driver dependency, which matters in Remote Desktop sessions.
+        if let Err(e) = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("skia-software".into())
+            .with_winit_window_attributes_hook(window_attributes)
+            .select()
+        {
+            log(&format!("Renderer: {e}"));
+        }
+        let ui = match MainWindow::new() {
+            Ok(ui) => ui,
+            Err(e) => {
+                log(&format!("Could not create the window: {e}"));
+                message(HWND::default(), &format!("IconHarbor could not create its window: {e}"));
+                return;
+            }
+        };
+        set_strings(&ui);
+        apply_theme(&ui);
+        wire(&ui);
+        let rows = Rc::new(VecModel::<SetupRow>::default());
+        ui.set_rows(ModelRc::from(rows.clone()));
+        ui.set_startup(matches!(crate::startup::state(), crate::startup::State::On));
+
+        // Hidden top-level window for the tray, timer and broadcasts.
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let res = PCWSTR(1 as *const u16);
-        let big = LoadIconMetric(Some(inst), res, LIM_LARGE).unwrap_or_default();
-        let small = LoadIconMetric(Some(inst), res, LIM_SMALL).unwrap_or_default();
+        let small = LoadIconMetric(Some(inst), PCWSTR(1 as *const u16), LIM_SMALL).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: inst,
-            hIcon: big,
-            hIconSm: small,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut c_void),
             lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let title = Wide::new("IconHarbor");
-        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title.pcwstr(), style, CW_USEDEFAULT, CW_USEDEFAULT, 600, 700, None, None, Some(inst), None) else {
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("IconHarbor"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(inst), None) else {
             return;
         };
-        create_controls(hwnd, inst);
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let fonts = make_fonts(dpi);
-        apply_fonts(hwnd, &fonts);
-        set_columns(hwnd, dpi);
 
         let mut app = App {
             hwnd,
-            dpi,
-            fonts,
+            ui: ui.clone_strong(),
             runner: Runner::new(),
             busy: None,
             rules: Vec::new(),
@@ -2194,12 +2044,16 @@ pub fn run() {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             actions: Vec::new(),
             view_key: String::new(),
-            list_ids: Vec::new(),
+            rows_key: String::new(),
+            rows,
+            menu_key: String::new(),
             selected: None,
             scope_choices: Vec::new(),
+            pending: None,
             tip: "IconHarbor".into(),
             icon_small: small,
             load_error: None,
+            placed: false,
             updates: {
                 let (tx, rx) = channel();
                 Updates {
@@ -2212,6 +2066,7 @@ pub fn run() {
                     // Let the screens settle and icons be restored before going online.
                     next_check: Instant::now() + Duration::from_secs(20),
                     announced: None,
+                    key: String::new(),
                 }
             },
         };
@@ -2219,28 +2074,18 @@ pub fn run() {
         app.tray(NIM_ADD);
         let first = app.rules.is_empty();
         APP.with(|c| *c.borrow_mut() = Some(app));
-        with_app(|a| {
-            a.tick();
-            a.fill_list();
-        });
-        set_checked(item(hwnd, ID_STARTUP), matches!(crate::startup::state(), crate::startup::State::On));
-        let auto = with_app(|a| a.settings.check_for_updates).unwrap_or(true);
-        set_checked(item(hwnd, ID_AUTO_CHECK), auto);
+        with_app(|a| a.tick());
         SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
         log(&format!("Started {}", env!("CARGO_PKG_VERSION")));
         if let Some((title, text)) = crate::update::notice() {
             with_app(|a| a.balloon(&title, &text));
         }
-        if first {
-            open_window(hwnd);
+        if first || std::env::var_os("ICONHARBOR_SHOW").is_some() {
+            open_window();
         }
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if !IsDialogMessageW(hwnd, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        if let Err(e) = slint::run_event_loop_until_quit() {
+            log(&format!("Event loop: {e}"));
         }
         APP.with(|c| *c.borrow_mut() = None);
         let _ = mutex;
