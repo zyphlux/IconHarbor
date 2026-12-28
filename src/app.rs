@@ -73,6 +73,9 @@ const DANGER: i32 = 3;
 const INFO: i32 = 4;
 
 // Action button kinds.
+/// How long a success note ("Saved", "Restored") replaces the usual status pill.
+const FLASH: Duration = Duration::from_secs(4);
+
 const PRIMARY: i32 = 0;
 const SECONDARY: i32 = 1;
 
@@ -117,6 +120,10 @@ struct Visit {
     notified: bool,
     warned: bool,
     restored: usize,
+    /// The user clicked Restore; report the result even when nothing moved.
+    asked: bool,
+    /// The last requested restore found every icon already in place.
+    in_place: bool,
     undo: bool,
     just_saved: bool,
     stable: Option<(u64, u32)>,
@@ -137,6 +144,8 @@ impl Visit {
             notified: false,
             warned: false,
             restored: 0,
+            asked: false,
+            in_place: false,
             undo: false,
             just_saved: false,
             stable: None,
@@ -228,6 +237,8 @@ struct App {
     load_error: Option<String>,
     placed: bool,
     updates: Updates,
+    /// A short success note for the status pill ("Saved", "Restored") and when it was set.
+    flash: Option<(String, Instant)>,
 }
 
 thread_local! {
@@ -576,10 +587,16 @@ impl App {
         }
         match job {
             Job::Apply(_) => {
+                let asked = std::mem::take(&mut self.visit.asked);
                 if o.ok {
                     self.visit.watching = true;
                     self.visit.issue = None;
                     self.visit.restored = o.moved;
+                    self.visit.in_place = asked && o.moved == 0;
+                    if asked {
+                        let note = if o.moved > 0 { tr("Restored", "已恢复") } else { tr("Already in place", "已在原位") };
+                        self.flash = Some((note.into(), Instant::now()));
+                    }
                     self.visit.undo = o.moved > 0;
                     self.visit.next_sample = Instant::now() + Duration::from_secs(6);
                     if o.moved > 0 {
@@ -655,6 +672,7 @@ impl App {
                     self.visit.watching = true;
                     self.visit.just_saved = true;
                     self.visit.next_sample = Instant::now() + Duration::from_secs(6);
+                    self.flash = Some((tr("Saved", "已保存").into(), Instant::now()));
                 } else if o.fail != Some(Fail::Arrange) {
                     note = Some(fail_text(o.fail, &o.detail));
                 }
@@ -864,12 +882,18 @@ impl App {
             }
             if v.restored > 0 {
                 lines.push(trf!("Just put {} icons back.", "刚把 {} 个图标放回了原位。", v.restored));
+            } else if v.in_place {
+                lines.push(tr("Every icon was already in place.", "所有图标本来就在原位。").to_string());
             }
             let mut actions = vec![restore(), (tr("Replace saved positions…", "替换已保存的位置…").into(), Action::Overwrite, SECONDARY)];
             if v.undo {
                 actions.push((tr("Undo restore", "撤销恢复").into(), Action::UndoRestore, SECONDARY));
             }
-            let mut view = View::simple(title, lines.join("\n"), Some((tr("Auto-save on", "自动保存已开启").into(), SUCCESS)));
+            let pill = match &self.flash {
+                Some((note, at)) if at.elapsed() < FLASH => note.clone(),
+                _ => tr("Auto-save on", "自动保存已开启").into(),
+            };
+            let mut view = View::simple(title, lines.join("\n"), Some((pill, SUCCESS)));
             view.actions = actions;
             return view;
         }
@@ -949,7 +973,17 @@ impl App {
 
     /// Push the current state to the window and tray.
     fn refresh(&mut self) {
-        let view = self.view();
+        let mut view = self.view();
+        // A job the user started can take a few seconds: say what is happening.
+        let working = match &self.busy {
+            Some(Job::Save(_) | Job::Register(_) | Job::Adopt(_)) => Some(tr("Saving…", "正在保存…")),
+            Some(Job::Revert(_) | Job::PreInstall(_)) => Some(tr("Moving icons…", "正在移动图标…")),
+            Some(Job::ArrangeOff) => Some(tr("Turning off…", "正在关闭…")),
+            _ => None,
+        };
+        if let Some(w) = working {
+            view.pill = Some((w.into(), INFO));
+        }
         let ui = self.ui.clone_strong();
         let (tile_list, aspect, spoken) = tiles(&self.disp);
         let pill = view.pill.clone().unwrap_or_default();
@@ -1392,6 +1426,8 @@ impl App {
                     self.visit.issue = None;
                     self.visit.watching = false;
                     self.visit.tries = 3;
+                    self.visit.asked = true;
+                    self.visit.in_place = false;
                     Plan::Start(Job::Apply(id))
                 }
                 None => Plan::None,
@@ -1872,6 +1908,33 @@ fn wire(ui: &MainWindow) {
             );
         });
     });
+    ui.on_name_accepted(|| {
+        with_app(|a| {
+            if a.busy.is_some() {
+                return;
+            }
+            if a.actions.iter().any(|x| *x == Action::SaveNew) {
+                let p = a.plan(&Action::SaveNew);
+                a.run_plan(p);
+            }
+        });
+    });
+    ui.window().on_close_requested(|| {
+        with_app(|a| {
+            if !a.settings.tray_hint_shown {
+                a.settings.tray_hint_shown = true;
+                profiles::save_settings(&a.settings);
+                a.balloon(
+                    tr("IconHarbor is still running", "IconHarbor 仍在运行"),
+                    tr(
+                        "It keeps watching your screens from the notification area. To quit, use More → Exit IconHarbor.",
+                        "它会在通知区域继续守护你的桌面图标。要退出，请点“更多”→“退出 IconHarbor”。",
+                    ),
+                );
+            }
+        });
+        slint::CloseRequestResponse::HideWindow
+    });
     ui.on_toggle_startup(startup_toggled);
     ui.on_menu(window_menu);
     ui.on_dialog_done(dialog_done);
@@ -2054,6 +2117,7 @@ pub fn run() {
             icon_small: small,
             load_error: None,
             placed: false,
+            flash: None,
             updates: {
                 let (tx, rx) = channel();
                 Updates {

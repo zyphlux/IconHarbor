@@ -1,7 +1,7 @@
 // IconHarbor main window. Fluent style, light and dark follow Windows.
 // All text comes from Rust (`T`) so it follows the Windows display language.
 
-import { Button, LineEdit, ComboBox, CheckBox, Switch, ScrollView, Palette, AboutSlint } from "std-widgets.slint";
+import { Button, LineEdit, ComboBox, CheckBox, Switch, ScrollView, Spinner, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct MonitorTile {
     x: float,
@@ -424,7 +424,7 @@ component RowHeader inherits Rectangle {
                 }
                 if root.setup.similar: Pill {
                     text: T.similar;
-                    tone: 2;
+                    tone: 4;
                     accessible-role: AccessibleRole.none;
                     height: 20px;
                 }
@@ -567,6 +567,8 @@ export component MainWindow inherits Window {
     property <bool> blocked: root.dialog-visible || root.about-visible;
 
     callback action(int);
+    // Enter in the setup-name box.
+    callback name-accepted();
     callback select(int);
     callback save-edit();
     callback delete-edit();
@@ -581,8 +583,16 @@ export component MainWindow inherits Window {
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
 
+    // Scroll just enough to show content from `top` to `bottom` (content coordinates),
+    // keeping `top` visible when the range is taller than the view.
+    function reveal(top: length, bottom: length) {
+        if bottom > -scroller.content-y + scroller.visible-height {
+            scroller.content-y = -max(0px, min(top, bottom - scroller.visible-height));
+        }
+    }
+
     VerticalLayout {
-        ScrollView {
+        scroller := ScrollView {
             vertical-stretch: 1;
             content-width: self.visible-width;
             content-height: body.preferred-height;
@@ -698,6 +708,7 @@ export component MainWindow inherits Window {
                                     text <=> root.name-text;
                                     accessible-label: root.name-label;
                                     height: 32px;
+                                    accepted => { if !root.busy && !root.blocked { root.name-accepted(); } }
                                 }
                             }
                             if root.actions.length > 0: HorizontalLayout {
@@ -716,6 +727,16 @@ export component MainWindow inherits Window {
                                         enabled: !root.busy && !root.blocked;
                                         height: 32px;
                                         clicked => { root.action(i); }
+                                    }
+                                }
+                                if root.busy: VerticalLayout {
+                                    alignment: center;
+                                    padding-left: 4px;
+                                    Spinner {
+                                        indeterminate: true;
+                                        width: 20px;
+                                        height: 20px;
+                                        accessible-role: AccessibleRole.none;
                                     }
                                 }
                             }
@@ -770,91 +791,116 @@ export component MainWindow inherits Window {
                                     expanded: root.selected-id == r.id;
                                     toggled => { root.select(r.id); }
                                 }
-                                if root.selected-id == r.id: Rectangle {
+                                if root.selected-id == r.id: editor := Rectangle {
                                     background: Tok.subtle;
-                                    VerticalLayout {
-                                        padding: 16px;
-                                        padding-top: 12px;
-                                        spacing: 10px;
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            VerticalLayout {
-                                                spacing: 4px;
-                                                horizontal-stretch: 1;
-                                                Text {
-                                                    text: T.name;
-                                                    color: Tok.text;
-                                                    font-size: 12px;
-                                                }
-                                                LineEdit {
-                                                    enabled: !root.blocked;
-                                                    text: root.edit-name;
-                                                    init => { self.focus(); }
-                                                    accessible-label: T.name;
-                                                    height: 32px;
-                                                    edited(t) => { root.edit-name = t; }
-                                                }
+                                    // Once laid out, bring the whole editor, buttons included, into view
+                                    // with its row header (60px above) still showing.
+                                    Timer {
+                                        interval: 1ms;
+                                        triggered => {
+                                            self.running = false;
+                                            root.reveal(
+                                                editor.absolute-position.y - scroller.absolute-position.y - scroller.content-y - 60px,
+                                                editor.absolute-position.y - scroller.absolute-position.y - scroller.content-y + editor.height + 8px);
+                                        }
+                                    }
+                                    // Esc from any field closes the editor without saving.
+                                    FocusScope {
+                                        focus-on-click: false;
+                                        focus-on-tab-navigation: false;
+                                        key-pressed(e) => {
+                                            if e.text == Key.Escape {
+                                                root.select(r.id);
+                                                return accept;
                                             }
-                                            VerticalLayout {
-                                                spacing: 4px;
-                                                width: 136px;
-                                                Text {
-                                                    text: T.wait-seconds;
-                                                    color: Tok.text;
-                                                    font-size: 12px;
-                                                }
-                                                LineEdit {
-                                                    enabled: !root.blocked;
-                                                    min-width: 136px;
-                                                    text: root.edit-settle;
-                                                    input-type: number;
-                                                    accessible-label: T.wait-seconds;
-                                                    height: 32px;
-                                                    edited(t) => { root.edit-settle = t; }
-                                                }
-                                            }
+                                            return reject;
                                         }
                                         VerticalLayout {
-                                            spacing: 4px;
-                                            Text {
-                                                text: T.recognise;
-                                                color: Tok.text;
-                                                font-size: 12px;
+                                            padding: 16px;
+                                            padding-top: 12px;
+                                            spacing: 10px;
+                                            HorizontalLayout {
+                                                spacing: 12px;
+                                                VerticalLayout {
+                                                    spacing: 4px;
+                                                    horizontal-stretch: 1;
+                                                    Text {
+                                                        text: T.name;
+                                                        color: Tok.text;
+                                                        font-size: 12px;
+                                                    }
+                                                    LineEdit {
+                                                        enabled: !root.blocked;
+                                                        text: root.edit-name;
+                                                        init => { self.focus(); }
+                                                        accessible-label: T.name;
+                                                        height: 32px;
+                                                        edited(t) => { root.edit-name = t; }
+                                                        accepted => { if !root.busy && !root.blocked { root.save-edit(); } }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    spacing: 4px;
+                                                    width: 136px;
+                                                    Text {
+                                                        text: T.wait-seconds;
+                                                        color: Tok.text;
+                                                        font-size: 12px;
+                                                    }
+                                                    LineEdit {
+                                                        enabled: !root.blocked;
+                                                        min-width: 136px;
+                                                        text: root.edit-settle;
+                                                        input-type: number;
+                                                        accessible-label: T.wait-seconds;
+                                                        height: 32px;
+                                                        edited(t) => { root.edit-settle = t; }
+                                                        accepted => { if !root.busy && !root.blocked { root.save-edit(); } }
+                                                    }
+                                                }
                                             }
-                                            ComboBox {
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                Text {
+                                                    text: T.recognise;
+                                                    color: Tok.text;
+                                                    font-size: 12px;
+                                                }
+                                                ComboBox {
+                                                    enabled: !root.blocked;
+                                                    model: root.scope-options;
+                                                    current-index: root.edit-scope;
+                                                    accessible-label: T.recognise;
+                                                    selected(v) => { root.edit-scope = self.current-index; }
+                                                }
+                                            }
+                                            if root.show-client: CheckBox {
                                                 enabled: !root.blocked;
-                                                model: root.scope-options;
-                                                current-index: root.edit-scope;
-                                                accessible-label: T.recognise;
-                                                selected(v) => { root.edit-scope = self.current-index; }
+                                                text: T.client-only;
+                                                checked: root.edit-client;
+                                                toggled => { root.edit-client = self.checked; }
                                             }
-                                        }
-                                        if root.show-client: CheckBox {
-                                            enabled: !root.blocked;
-                                            text: T.client-only;
-                                            checked: root.edit-client;
-                                            toggled => { root.edit-client = self.checked; }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            padding-top: 4px;
-                                            TextButton {
-                                                text: T.delete;
-                                                fg: Tok.tone-fg(3);
-                                                enabled: !root.busy && !root.blocked;
-                                                clicked => { root.delete-edit(); }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                            Button {
-                                                enabled: !root.blocked;
-                                                text: T.cancel;
-                                                height: 32px;
-                                                clicked => { root.select(r.id); }
-                                            }
-                                            AccentButton {
-                                                text: T.save-changes;
-                                                enabled: !root.busy && !root.blocked;
-                                                clicked => { root.save-edit(); }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                padding-top: 4px;
+                                                TextButton {
+                                                    text: T.delete;
+                                                    fg: Tok.tone-fg(3);
+                                                    enabled: !root.busy && !root.blocked;
+                                                    clicked => { root.delete-edit(); }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                Button {
+                                                    enabled: !root.blocked;
+                                                    text: T.cancel;
+                                                    height: 32px;
+                                                    clicked => { root.select(r.id); }
+                                                }
+                                                AccentButton {
+                                                    text: T.save-changes;
+                                                    enabled: !root.busy && !root.blocked;
+                                                    clicked => { root.save-edit(); }
+                                                }
                                             }
                                         }
                                     }
