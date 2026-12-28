@@ -241,6 +241,9 @@ pub struct Settings {
     /// A release the user chose to skip, such as `2.1.0`. It is not announced again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub skipped_update: String,
+    /// The "still running in the notification area" hint was shown after the first close.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tray_hint_shown: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -251,7 +254,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { ignored: Vec::new(), check_for_updates: true, skipped_update: String::new(), extra: BTreeMap::new() }
+        Settings { ignored: Vec::new(), check_for_updates: true, skipped_update: String::new(), tray_hint_shown: false, extra: BTreeMap::new() }
     }
 }
 
